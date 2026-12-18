@@ -1,7 +1,7 @@
 const int = @import("cute/int.zig");
 pub const layout = @import("cute/layout.zig");
 const algebra = @import("cute/algebra.zig");
-pub const swizzle = @import("cute/swizzle.zig");
+const swizzle = @import("cute/swizzle.zig");
 pub const tensor = @import("cute/tensor.zig");
 
 pub const Int = int.Int;
@@ -21,6 +21,8 @@ pub const logicalDivide = algebra.logicalDivide;
 pub const zippedDivide = algebra.zippedDivide;
 pub const localTile = algebra.localTile;
 pub const localPartition = algebra.localPartition;
+pub const upcast = algebra.upcast;
+pub const downcast = algebra.downcast;
 pub const Swizzle = swizzle.Swizzle;
 pub const Tensor = tensor.Tensor;
 

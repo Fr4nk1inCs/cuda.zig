@@ -1119,7 +1119,7 @@ fn padRestCoord(comptime RestShape: type, coord: anytype) PadRestCoordType(RestS
 }
 
 fn LocalTilePlan(comptime L: type, comptime Tiler: type, comptime TileCoord: type) type {
-    @setEvalBranchQuota(30_000);
+    @setEvalBranchQuota(100_000);
     const Z = ZippedDividePlan(L, Tiler);
     const ZOut = Z.Out;
     const z_shapes = @typeInfo(ZOut.Shape).@"struct".field_types;
@@ -1169,7 +1169,7 @@ fn ProductEachType(comptime S: type) type {
 }
 
 fn LocalPartitionPlan(comptime L: type, comptime ThreadLayout: type) type {
-    @setEvalBranchQuota(30_000);
+    @setEvalBranchQuota(100_000);
     if (!isLayoutType(L)) @compileError("localPartition expects a plain Layout, got " ++ @typeName(L));
     if (!isLayoutType(ThreadLayout)) @compileError("localPartition thread_layout must be a plain Layout");
     if (!ThreadLayout.is_static) @compileError("localPartition requires a static compact bijective thread_layout");
@@ -1201,6 +1201,254 @@ pub fn localPartition(
     tid: u32,
 ) LocalPartitionPlan(@TypeOf(l), @TypeOf(thread_layout)).Out {
     return LocalPartitionPlan(@TypeOf(l), @TypeOf(thread_layout)).apply(l, thread_layout, tid);
+}
+
+
+fn UpcastTreePlan(comptime S: type, comptime D: type, comptime n: comptime_int) type {
+    if (isTuple(S)) {
+        const s_types = @typeInfo(S).@"struct".field_types;
+        const d_types = @typeInfo(D).@"struct".field_types;
+        const len = s_types.len;
+        const plans = comptime blk: {
+            var out_s: [len]type = undefined;
+            var out_d: [len]type = undefined;
+            for (0..len) |i| {
+                const Sub = UpcastTreePlan(s_types[i], d_types[i], n);
+                out_s[i] = Sub.OutS;
+                out_d[i] = Sub.OutD;
+            }
+            break :blk .{ .OutS = @Tuple(&out_s), .OutD = @Tuple(&out_d) };
+        };
+        return struct {
+            const OutS = plans.OutS;
+            const OutD = plans.OutD;
+            fn apply(s: S, d: D) struct { s: OutS, d: OutD } {
+                var os: OutS = undefined;
+                var od: OutD = undefined;
+                inline for (0..len) |i| {
+                    const Sub = UpcastTreePlan(s_types[i], d_types[i], n);
+                    const r = Sub.apply(s[i], d[i]);
+                    os[i] = r.s;
+                    od[i] = r.d;
+                }
+                return .{ .s = os, .d = od };
+            }
+        };
+    }
+
+    if (isIntType(D) and D.value == 0) {
+        return struct {
+            const OutS = S;
+            const OutD = Int(0);
+            fn apply(s: S, _: D) struct { s: OutS, d: OutD } {
+                return .{ .s = s, .d = .{} };
+            }
+        };
+    }
+
+    if (isRuntimeUInt(D)) {
+        return struct {
+            const OutS = S;
+            const OutD = D;
+            fn apply(s: S, d: D) struct { s: OutS, d: OutD } {
+                if (comptime n > std.math.maxInt(D)) {
+                    std.debug.assert(d == 0);
+                    return .{ .s = s, .d = 0 };
+                }
+                std.debug.assert(d % @as(D, n) == 0);
+                return .{ .s = s, .d = d / @as(D, n) };
+            }
+        };
+    }
+
+    const dv: comptime_int = D.value;
+    if (dv < n) {
+        if (@rem(n, dv) != 0) {
+            @compileError(std.fmt.comptimePrint(
+                "upcast({d}) requires factor n to be divisible by sub-vector stride {d}",
+                .{ n, dv },
+            ));
+        }
+        const factor: comptime_int = @divExact(n, dv);
+        if (isIntType(S)) {
+            if (@rem(S.value, factor) != 0) {
+                @compileError(std.fmt.comptimePrint(
+                    "upcast({d}) requires whole-vector divisibility: extent {d} is not divisible by {d}",
+                    .{ n, S.value, factor },
+                ));
+            }
+            return struct {
+                const OutS = Int(@divExact(S.value, factor));
+                const OutD = Int(1);
+                fn apply(_: S, _: D) struct { s: OutS, d: OutD } {
+                    return .{ .s = .{}, .d = .{} };
+                }
+            };
+        } else {
+            if (factor > std.math.maxInt(S)) {
+                @compileError("upcast sub-vector factor exceeds positive dynamic extent range of " ++ @typeName(S));
+            }
+            return struct {
+                const OutS = S;
+                const OutD = Int(1);
+                fn apply(s: S, _: D) struct { s: OutS, d: OutD } {
+                    std.debug.assert(s % @as(S, factor) == 0);
+                    return .{ .s = s / @as(S, factor), .d = .{} };
+                }
+            };
+        }
+    } else {
+        if (@rem(dv, n) != 0) {
+            @compileError(std.fmt.comptimePrint(
+                "upcast({d}) requires stride {d} to be divisible by n",
+                .{ n, dv },
+            ));
+        }
+        return struct {
+            const OutS = S;
+            const OutD = Int(@divExact(dv, n));
+            fn apply(s: S, _: D) struct { s: OutS, d: OutD } {
+                return .{ .s = s, .d = .{} };
+            }
+        };
+    }
+}
+
+fn UpcastPlan(comptime L: type, comptime n: comptime_int) type {
+    @setEvalBranchQuota(20_000);
+    if (n < 1) @compileError("upcast requires n >= 1");
+    if (!isLayoutType(L)) @compileError("upcast expects a plain Layout, got " ++ @typeName(L));
+    if (n == 1) {
+        return struct {
+            const Out = L;
+            fn apply(l: L) Out {
+                return l;
+            }
+        };
+    }
+    const Tree = UpcastTreePlan(L.Shape, L.Stride, n);
+    const OutL = Layout(Tree.OutS, Tree.OutD);
+    return struct {
+        const Out = OutL;
+        fn apply(l: L) Out {
+            const r = Tree.apply(l.shape, l.stride);
+            return .{ .shape = r.s, .stride = r.d };
+        }
+    };
+}
+
+/// Vectorizes `layout` to view `n` contiguous elements as 1 vector (requires `n >= 1`).
+pub fn upcast(l: anytype, comptime n: comptime_int) UpcastPlan(@TypeOf(l), n).Out {
+    return UpcastPlan(@TypeOf(l), n).apply(l);
+}
+
+fn hasStaticStrideOne(comptime D: type) bool {
+    if (isIntType(D)) return D.value == 1;
+    if (isTuple(D)) {
+        const types = @typeInfo(D).@"struct".field_types;
+        inline for (types) |FieldT| {
+            if (hasStaticStrideOne(FieldT)) return true;
+        }
+    }
+    return false;
+}
+
+fn DowncastScaleType(comptime T: type, comptime n: comptime_int, comptime Idx: type) type {
+    if (isIntType(T)) {
+        const prod = T.value * n;
+        if (prod > std.math.maxInt(u64)) @compileError("downcast static product exceeds u64 range");
+        return Int(prod);
+    }
+    return Idx;
+}
+
+fn DowncastTreeTypes(comptime S: type, comptime D: type, comptime n: comptime_int, comptime Idx: type) struct { OutS: type, OutD: type } {
+    if (isTuple(S)) {
+        const s_types = @typeInfo(S).@"struct".field_types;
+        const d_types = @typeInfo(D).@"struct".field_types;
+        var out_s: [s_types.len]type = undefined;
+        var out_d: [s_types.len]type = undefined;
+        for (0..s_types.len) |i| {
+            const sub = DowncastTreeTypes(s_types[i], d_types[i], n, Idx);
+            out_s[i] = sub.OutS;
+            out_d[i] = sub.OutD;
+        }
+        return .{ .OutS = @Tuple(&out_s), .OutD = @Tuple(&out_d) };
+    }
+    if (isIntType(D) and D.value == 1) {
+        return .{ .OutS = DowncastScaleType(S, n, Idx), .OutD = Int(1) };
+    }
+    return .{ .OutS = S, .OutD = DowncastScaleType(D, n, Idx) };
+}
+
+fn evalDowncastTree(
+    comptime S: type,
+    comptime D: type,
+    comptime n: comptime_int,
+    comptime Idx: type,
+    s: S,
+    d: D,
+) struct {
+    s: DowncastTreeTypes(S, D, n, Idx).OutS,
+    d: DowncastTreeTypes(S, D, n, Idx).OutD,
+} {
+    const TOut = comptime DowncastTreeTypes(S, D, n, Idx);
+    if (comptime isTuple(S)) {
+        const s_types = @typeInfo(S).@"struct".field_types;
+        const d_types = @typeInfo(D).@"struct".field_types;
+        var os: TOut.OutS = undefined;
+        var od: TOut.OutD = undefined;
+        inline for (0..s_types.len) |i| {
+            const r = evalDowncastTree(s_types[i], d_types[i], n, Idx, s[i], d[i]);
+            os[i] = r.s;
+            od[i] = r.d;
+        }
+        return .{ .s = os, .d = od };
+    }
+    if (comptime isIntType(D) and D.value == 1) {
+        if (comptime isIntType(S)) return .{ .s = .{}, .d = .{} };
+        const x: Idx = @as(Idx, s);
+        std.debug.assert(x <= std.math.maxInt(Idx) / @as(Idx, n));
+        return .{ .s = x * @as(Idx, n), .d = .{} };
+    }
+    if (comptime isIntType(D)) return .{ .s = s, .d = .{} };
+    const x: Idx = @as(Idx, d);
+    std.debug.assert(x <= std.math.maxInt(Idx) / @as(Idx, n));
+    return .{ .s = s, .d = x * @as(Idx, n) };
+}
+
+fn DowncastPlan(comptime L: type, comptime n: comptime_int) type {
+    @setEvalBranchQuota(20_000);
+    if (n < 1) @compileError("downcast requires n >= 1");
+    if (!isLayoutType(L)) @compileError("downcast expects a plain Layout, got " ++ @typeName(L));
+    if (n == 1) {
+        return struct {
+            const Out = L;
+            fn apply(l: L) Out {
+                return l;
+            }
+        };
+    }
+    if (!hasStaticStrideOne(L.Stride)) {
+        @compileError("downcast(n > 1) requires at least one static stride-Int(1) leaf");
+    }
+    const Probe = DowncastTreeTypes(L.Shape, L.Stride, n, L.Index);
+    const ProbeL = Layout(Probe.OutS, Probe.OutD);
+    const OutIdx = ProbeL.Index;
+    const Final = DowncastTreeTypes(L.Shape, L.Stride, n, OutIdx);
+    const OutL = Layout(Final.OutS, Final.OutD);
+    return struct {
+        const Out = OutL;
+        fn apply(l: L) Out {
+            const r = evalDowncastTree(L.Shape, L.Stride, n, OutIdx, l.shape, l.stride);
+            return .{ .shape = r.s, .stride = r.d };
+        }
+    };
+}
+
+/// Expands stride-1 modes by `n` and scales other strides by `n` (requires `n >= 1`).
+pub fn downcast(l: anytype, comptime n: comptime_int) DowncastPlan(@TypeOf(l), n).Out {
+    return DowncastPlan(@TypeOf(l), n).apply(l);
 }
 
 test "coalesce merges hierarchical contiguous modes" {
@@ -1475,4 +1723,59 @@ test "localPartition distributes tiles across flat, hierarchical, 1D, and partia
     const P3 = localPartition(StaticRowMajor(.{ 8, 8, 3 }){}, StaticRowMajor(.{ 4, 4 }){}, 5);
     try std.testing.expectEqual(@as(usize, 3), @TypeOf(P3.layout).rank);
     try std.testing.expectEqual((StaticRowMajor(.{ 8, 8, 3 }){}).crd2idx(.{ 1, 1, 2 }), P3.offset + P3.layout.crd2idx(.{ 0, 0, 2 }));
+}
+
+test "upcast and downcast round-trip vector and dynamic layouts" {
+    const makeLayout = layout_mod.makeLayout;
+    var k: u32 = 64;
+    _ = &k;
+    const f16_l = makeLayout(.{ Int(128){}, Int(32){} }, .{ k, Int(1){} });
+    const vec_l = upcast(f16_l, 8);
+    try std.testing.expect(@TypeOf(vec_l.shape) == @Tuple(&.{ Int(128), Int(4) }));
+    try std.testing.expectEqual(@as(u32, 8), vec_l.stride[0]);
+    try std.testing.expect(@TypeOf(vec_l.stride[1]) == Int(1));
+
+    const back_l = downcast(vec_l, 8);
+    try std.testing.expect(@TypeOf(back_l.shape) == @Tuple(&.{ Int(128), Int(32) }));
+    try std.testing.expectEqual(@as(u32, 64), back_l.stride[0]);
+    try std.testing.expect(@TypeOf(back_l.stride[1]) == Int(1));
+
+    var dyn_n: u32 = 32;
+    _ = &dyn_n;
+    const dyn_u = upcast(makeLayout(.{ Int(4){}, dyn_n }, .{ dyn_n, Int(1){} }), 8);
+    try std.testing.expectEqual(@as(u32, 4), dyn_u.shape[1]);
+    try std.testing.expectEqual(@as(u32, 4), dyn_u.stride[0]);
+    const dyn_d = downcast(dyn_u, 8);
+    try std.testing.expectEqual(@as(u32, 32), dyn_d.shape[1]);
+    try std.testing.expectEqual(@as(u32, 32), dyn_d.stride[0]);
+}
+
+test "upcast and downcast handle broadcast, sub-vector stride, and n == 1 identity" {
+    const StaticLayout = layout_mod.StaticLayout;
+    const bcast = StaticLayout(.{ 4, 16 }, .{ 0, 1 }){};
+    try std.testing.expect(@TypeOf(upcast(bcast, 4)) == StaticLayout(.{ 4, 4 }, .{ 0, 1 }));
+    try std.testing.expect(@TypeOf(downcast(bcast, 4)) == StaticLayout(.{ 4, 64 }, .{ 0, 1 }));
+
+    const up4 = upcast(StaticLayout(8, 2){}, 4);
+    try std.testing.expect(@TypeOf(up4) == StaticLayout(4, 1));
+    try std.testing.expect(@TypeOf(downcast(up4, 4)) == StaticLayout(16, 1));
+
+    const no_one = StaticLayout(.{ 4, 8 }, .{ 16, 2 }){};
+    try std.testing.expect(@TypeOf(upcast(no_one, 1)) == @TypeOf(no_one));
+    try std.testing.expect(@TypeOf(downcast(no_one, 1)) == @TypeOf(no_one));
+}
+
+test "upcast handles oversized divisor with dynamic zero stride" {
+    var zero_d: u32 = 0;
+    _ = &zero_d;
+    try std.testing.expectEqual(@as(u32, 0), upcast(layout_mod.makeLayout(Int(4){}, zero_d), 1 << 32).stride);
+}
+
+test "downcast widens Index to u64 when static product exceeds u32" {
+    var dyn_m: u32 = 4;
+    _ = &dyn_m;
+    const wide_d = downcast(layout_mod.makeLayout(.{ dyn_m, Int(1 << 30){} }, .{ @as(u32, 1 << 30), Int(1){} }), 8);
+    try std.testing.expect(@TypeOf(wide_d).Index == u64);
+    try std.testing.expect(@TypeOf(wide_d.shape[1]) == Int(1 << 33));
+    try std.testing.expectEqual(@as(u64, 1 << 33), wide_d.stride[0]);
 }

@@ -109,8 +109,23 @@ fn staticMaxOffsetOf(comptime S: type, comptime D: type) comptime_int {
     return (S.value - 1) * D.value;
 }
 
+fn needsU64Leaf(comptime T: type) bool {
+    if (T == u64) return true;
+    if (isIntType(T)) {
+        if (T.value > std.math.maxInt(u64)) @compileError("Layout static leaf exceeds u64 range");
+        return T.value > std.math.maxInt(u32);
+    }
+    if (isTuple(T)) {
+        const types = @typeInfo(T).@"struct".field_types;
+        inline for (types) |FieldT| {
+            if (needsU64Leaf(FieldT)) return true;
+        }
+    }
+    return false;
+}
+
 fn computeIndexType(comptime CS: type, comptime CD: type) type {
-    var needs_u64 = hasU64Leaf(CS) or hasU64Leaf(CD);
+    var needs_u64 = needsU64Leaf(CS) or needsU64Leaf(CD);
     if (isStaticType(CS)) {
         const sz = staticSizeOf(CS);
         if (sz > std.math.maxInt(u64)) @compileError("Layout static size exceeds u64 range");
