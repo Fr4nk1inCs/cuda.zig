@@ -8,9 +8,12 @@ pub const intVal = int.intVal;
 pub const All = int.All;
 pub const all = int.all;
 pub const Layout = layout.Layout;
-pub const ComposedLayout = layout.ComposedLayout;
-pub const RowMajor = layout.RowMajor;
-pub const ColMajor = layout.ColMajor;
+pub const StaticLayout = layout.StaticLayout;
+pub const StaticRowMajor = layout.StaticRowMajor;
+pub const StaticColMajor = layout.StaticColMajor;
+pub const makeLayout = layout.makeLayout;
+pub const makeRowMajor = layout.makeRowMajor;
+pub const makeColMajor = layout.makeColMajor;
 pub const Swizzle = swizzle.Swizzle;
 pub const Tensor = tensor.Tensor;
 

@@ -12,7 +12,7 @@ pub const Params = extern struct {
 
 extern var dyn_smem: [0]u8 align(16) addrspace(.shared);
 
-const TileLayout = cuda.cute.RowMajor(.{ 16, 16 });
+const TileLayout = cuda.cute.StaticRowMajor(.{ 16, 16 });
 const TileSwizzle = cuda.cute.Swizzle(1, 3, 3);
 
 fn gemm16x16x16(p: Params) callconv(.kernel) void {

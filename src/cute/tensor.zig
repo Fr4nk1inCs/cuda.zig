@@ -39,7 +39,7 @@ pub fn Tensor(comptime Ptr: type, comptime L: type, comptime Swiz: ?type) type {
         }
 
         pub fn offset(_: Self, coord: anytype) u32 {
-            const raw = L.crd2idx(coord);
+            const raw = (L{}).crd2idx(coord);
             if (Swiz) |S| {
                 return S.apply(raw);
             }
@@ -62,7 +62,7 @@ pub fn Tensor(comptime Ptr: type, comptime L: type, comptime Swiz: ?type) type {
 
 test "Tensor view with Swizzle, null Swizzle, and over-aligned pointer" {
     var buf: [64]u32 align(16) = @splat(0);
-    const L = layout.RowMajor(.{ 8, 8 });
+    const L = layout.StaticRowMajor(.{ 8, 8 });
     const Sw = swizzle.Swizzle(2, 1, 2);
 
     const TSwiz = Tensor([*]align(16) u32, L, Sw);
@@ -71,7 +71,7 @@ test "Tensor view with Swizzle, null Swizzle, and over-aligned pointer" {
     for (0..8) |r| {
         for (0..8) |c| {
             t.store(.{ r, c }, @intCast(r * 100 + c));
-            try std.testing.expectEqual(Sw.apply(L.crd2idx(.{ r, c })), t.offset(.{ r, c }));
+            try std.testing.expectEqual(Sw.apply((L{}).crd2idx(.{ r, c })), t.offset(.{ r, c }));
         }
     }
     for (0..8) |r| {
@@ -83,5 +83,5 @@ test "Tensor view with Swizzle, null Swizzle, and over-aligned pointer" {
 
     const TPlain = Tensor([*]const u32, L, null);
     const tp = TPlain.init(&buf);
-    try std.testing.expectEqual(L.crd2idx(.{ 3, 5 }), tp.offset(.{ 3, 5 }));
+    try std.testing.expectEqual((L{}).crd2idx(.{ 3, 5 }), tp.offset(.{ 3, 5 }));
 }
