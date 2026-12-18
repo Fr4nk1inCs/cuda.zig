@@ -53,11 +53,22 @@ pub const DeviceTarget = struct {
         return initRoot(b, cuda_dep.path("src/root.zig"), opts);
     }
 
+    fn validatePtxFeature(ptx: []const u8) void {
+        if (!std.mem.startsWith(u8, ptx, "ptx") or ptx.len <= "ptx".len) {
+            std.debug.panic("invalid ptx_feature '{s}': expected a single bare ptxNN tag (e.g. \"ptx80\")", .{ptx});
+        }
+        for (ptx["ptx".len..]) |ch| {
+            if (ch < '0' or ch > '9') {
+                std.debug.panic("invalid ptx_feature '{s}': expected a single bare ptxNN tag (e.g. \"ptx80\")", .{ptx});
+            }
+        }
+    }
+
     fn initRoot(b: *std.Build, cuda_root: std.Build.LazyPath, opts: DeviceTargetOptions) DeviceTarget {
-        const cpu_features = if (opts.ptx_feature) |ptx|
-            b.fmt("{s}+{s}", .{ @tagName(opts.arch), ptx })
-        else
-            @tagName(opts.arch);
+        const cpu_features = if (opts.ptx_feature) |ptx| blk: {
+            validatePtxFeature(ptx);
+            break :blk b.fmt("{s}+{s}", .{ @tagName(opts.arch), ptx });
+        } else @tagName(opts.arch);
 
         const query = std.Target.Query.parse(.{
             .arch_os_abi = "nvptx64-cuda-none",
@@ -159,9 +170,11 @@ fn addGpuTests(
     optimize: std.builtin.OptimizeMode,
 ) *std.Build.Step {
     const arch = b.option(Arch, "cuda-arch", "Target CUDA SM for GPU tests") orelse .sm_80;
+    const ptx_feature = b.option([]const u8, "cuda-ptx", "PTX ISA feature (e.g. ptx80, ptx87)") orelse "ptx80";
     const ptxas_verbose = b.option(bool, "ptxas-verbose", "Pass -v to ptxas") orelse false;
     const nv = DeviceTarget.initRoot(b, b.path("src/root.zig"), .{
         .arch = arch,
+        .ptx_feature = ptx_feature,
         .verbose = ptxas_verbose,
     });
 

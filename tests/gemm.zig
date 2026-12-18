@@ -34,8 +34,8 @@ fn gemm16x16x16(p: Params) callconv(.kernel) void {
 
     const cp_row = lane >> 1;
     const cp_col = (lane & 1) * 8;
-    ptx.cp_async.copy16(.cg, ptx.smemAddr(@ptrCast(sA.ptrAt(.{ cp_row, cp_col }))), @ptrCast(gA.ptrAt(.{ cp_row, cp_col })));
-    ptx.cp_async.copy16(.cg, ptx.smemAddr(@ptrCast(sB.ptrAt(.{ cp_row, cp_col }))), @ptrCast(gB.ptrAt(.{ cp_row, cp_col })));
+    ptx.cp_async.copy16(.{ .cache = .cache_global }, ptx.smemAddr(@ptrCast(sA.ptrAt(.{ cp_row, cp_col }))), @ptrCast(@alignCast(gA.ptrAt(.{ cp_row, cp_col }))));
+    ptx.cp_async.copy16(.{ .cache = .cache_global }, ptx.smemAddr(@ptrCast(sB.ptrAt(.{ cp_row, cp_col }))), @ptrCast(@alignCast(gB.ptrAt(.{ cp_row, cp_col }))));
     ptx.cp_async.commitGroup();
     ptx.cp_async.waitAll();
     ptx.barSync(0);
