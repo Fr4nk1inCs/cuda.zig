@@ -196,5 +196,45 @@ fn addGpuTests(
         .name = "gemm-test",
         .root_module = gemm_mod,
     });
-    return &b.addRunArtifact(gemm_tests).step;
+
+    const gemm_tiled_cubin = nv.addCubin(.{
+        .name = "gemm_tiled",
+        .root_source_file = b.path("tests/gemm_tiled.zig"),
+    });
+    b.step("sass-gemm-tiled", "Dump SASS for gemm_tiled reference kernel").dependOn(&gemm_tiled_cubin.addSassDump(b).step);
+
+    const gemm_tiled_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gemm_tiled.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    gemm_tiled_mod.addImport("cuda", cuda_mod);
+    gemm_tiled_cubin.embed(gemm_tiled_mod);
+
+    const gemm_tiled_tests = b.addTest(.{
+        .name = "gemm-tiled-test",
+        .root_module = gemm_tiled_mod,
+    });
+
+    const bench_mod = b.createModule(.{
+        .root_source_file = b.path("benchmarks/gemm/bench.zig"),
+        .target = target,
+        .optimize = .ReleaseFast,
+    });
+    bench_mod.addImport("cuda", cuda_mod);
+    bench_mod.addImport("gemm_tiled", gemm_tiled_mod);
+    gemm_tiled_cubin.embed(bench_mod);
+
+    const bench_lib = b.addLibrary(.{
+        .name = "gemm_bench",
+        .linkage = .dynamic,
+        .root_module = bench_mod,
+    });
+    const install_bench = b.addInstallArtifact(bench_lib, .{});
+    b.step("bench-gemm", "Build libgemm_bench.so for PyTorch cuBLAS benchmark").dependOn(&install_bench.step);
+
+    const gpu_step = b.step("test-gpu", "Run GPU tests");
+    gpu_step.dependOn(&b.addRunArtifact(gemm_tests).step);
+    gpu_step.dependOn(&b.addRunArtifact(gemm_tiled_tests).step);
+    return gpu_step;
 }
