@@ -3,10 +3,14 @@ const int = @import("int.zig");
 const layout_mod = @import("layout.zig");
 
 const Int = int.Int;
+const All = int.All;
+const all = int.all;
 const isIntType = int.isIntType;
+const isAll = int.isAll;
 const isTuple = int.isTuple;
 const isRuntimeUInt = int.isRuntimeUInt;
 const isScalarInt = int.isScalarInt;
+const isStaticType = int.isStaticType;
 const isLayoutType = layout_mod.isLayoutType;
 const Layout = layout_mod.Layout;
 
@@ -556,6 +560,649 @@ pub fn compose(a: anytype, b: anytype) ComposePlan(@TypeOf(a), @TypeOf(b)).Out {
     return ComposePlan(@TypeOf(a), @TypeOf(b)).apply(a, b);
 }
 
+
+fn validateTilerNoComptimeIntOrAll(comptime T: type, comptime label: []const u8) void {
+    if (T == comptime_int) {
+        @compileError("raw comptime_int is not allowed in " ++ label ++ "; use Int(v){} for static or @as(u32, v) for dynamic");
+    }
+    if (isAll(T)) {
+        @compileError("cute.all is a slice/coordinate sentinel only and is not allowed in " ++ label);
+    }
+    if (isLayoutType(T) or isScalarInt(T)) return;
+    if (isTuple(T)) {
+        const types = @typeInfo(T).@"struct".field_types;
+        if (types.len == 0) @compileError("empty tuple is not allowed in " ++ label);
+        inline for (types) |FieldT| {
+            validateTilerNoComptimeIntOrAll(FieldT, label);
+        }
+        return;
+    }
+    @compileError(label ++ " must be a Layout, Int(v), u32, u64, or tuple thereof, got " ++ @typeName(T));
+}
+
+fn FilterZerosShapeType(comptime S: type, comptime D: type) type {
+    if (isTuple(S)) {
+        const s_types = @typeInfo(S).@"struct".field_types;
+        const d_types = @typeInfo(D).@"struct".field_types;
+        var out: [s_types.len]type = undefined;
+        inline for (s_types, d_types, 0..) |ST, DT, i| {
+            out[i] = FilterZerosShapeType(ST, DT);
+        }
+        return @Tuple(&out);
+    }
+    if (isIntType(D) and D.value == 0) return Int(1);
+    return S;
+}
+
+fn evalFilterZerosShape(comptime S: type, comptime D: type, shape: S) FilterZerosShapeType(S, D) {
+    if (comptime isTuple(S)) {
+        const s_types = @typeInfo(S).@"struct".field_types;
+        const d_types = @typeInfo(D).@"struct".field_types;
+        var out: FilterZerosShapeType(S, D) = undefined;
+        inline for (0..s_types.len) |i| {
+            out[i] = evalFilterZerosShape(s_types[i], d_types[i], shape[i]);
+        }
+        return out;
+    }
+    if (comptime isIntType(D) and D.value == 0) return .{};
+    return shape;
+}
+
+fn FilterPlan(comptime L: type) type {
+    @setEvalBranchQuota(20_000);
+    if (!isLayoutType(L)) @compileError("filter expects a plain Layout, got " ++ @typeName(L));
+    const ZeroedL = Layout(FilterZerosShapeType(L.Shape, L.Stride), L.Stride);
+    const Coal = CoalescePlan(ZeroedL);
+    return struct {
+        const Out = Coal.Out;
+        fn apply(l: L) Out {
+            const zeroed: ZeroedL = .{
+                .shape = evalFilterZerosShape(L.Shape, L.Stride, l.shape),
+                .stride = l.stride,
+            };
+            return Coal.apply(zeroed);
+        }
+    };
+}
+
+fn isAllBroadcast(comptime L: type) bool {
+    return L.rank == 1 and isIntType(L.Shape) and L.Shape.value == 1 and isIntType(L.Stride) and L.Stride.value == 0;
+}
+
+fn hasU64Leaf(comptime T: type) bool {
+    if (T == u64) return true;
+    if (isTuple(T)) {
+        const types = @typeInfo(T).@"struct".field_types;
+        inline for (types) |FieldT| {
+            if (hasU64Leaf(FieldT)) return true;
+        }
+    }
+    return false;
+}
+
+fn staticLeavesExceedU32(comptime T: type) bool {
+    if (isIntType(T)) return T.value > std.math.maxInt(u32);
+    if (isTuple(T)) {
+        const types = @typeInfo(T).@"struct".field_types;
+        var static_prod: comptime_int = 1;
+        inline for (types) |FieldT| {
+            if (staticLeavesExceedU32(FieldT)) return true;
+            if (isIntType(FieldT)) static_prod *= FieldT.value;
+        }
+        return static_prod > std.math.maxInt(u32);
+    }
+    return false;
+}
+
+fn DivType(comptime Idx: type, comptime A: type, comptime B: type) type {
+    if (isIntType(B) and B.value <= 0) @compileError("division by non-positive static Int");
+    if (isIntType(A) and isIntType(B)) return Int(@divTrunc(A.value, B.value));
+    if (isIntType(A) and A.value == 0) return Int(0);
+    if (isIntType(B) and B.value == 1) return A;
+    return Idx;
+}
+
+fn CeilDivType(comptime Idx: type, comptime A: type, comptime B: type) type {
+    if (isIntType(B) and B.value <= 0) @compileError("ceilDiv by non-positive static Int");
+    if (isIntType(A) and isIntType(B)) return Int(ceilDivComptime(A.value, B.value));
+    if (isIntType(A) and A.value == 0) return Int(0);
+    if (isIntType(B) and B.value == 1) return A;
+    return Idx;
+}
+
+/// Folds flat shape leaves into one scalar extent (`Int(prod)` if static, else `Idx`).
+fn CoalesceShapeType(comptime Idx: type, comptime S: type) type {
+    const FlatS = FlatTupleType(S);
+    const types = @typeInfo(FlatS).@"struct".field_types;
+    var acc: type = Int(1);
+    for (types) |FieldT| {
+        acc = MulType(Idx, acc, FieldT);
+    }
+    return acc;
+}
+
+fn evalCoalesceShape(comptime Idx: type, shape: anytype) CoalesceShapeType(Idx, @TypeOf(shape)) {
+    const Out = CoalesceShapeType(Idx, @TypeOf(shape));
+    if (comptime isIntType(Out)) return .{};
+    const flat = flattenValues(shape);
+    const types = @typeInfo(@TypeOf(flat)).@"struct".field_types;
+    var acc: Idx = 1;
+    inline for (0..types.len) |i| {
+        const v = flat[i];
+        const V = @TypeOf(v);
+        if (comptime isIntType(V)) {
+            if (comptime V.value != 1) acc *= @as(Idx, @intCast(V.value));
+        } else {
+            std.debug.assert(v > 0);
+            acc *= @as(Idx, v);
+        }
+    }
+    return @intCast(acc);
+}
+
+/// Computes the layout of translation offsets tiling `filter(layout)` across `[0, cotarget)`.
+fn ComplementPlan(comptime L: type, comptime Cotarget: type) type {
+    @setEvalBranchQuota(30_000);
+    if (!isLayoutType(L)) @compileError("complement expects a plain Layout");
+    validateTilerNoComptimeIntOrAll(Cotarget, "complement cotarget");
+    if (isLayoutType(Cotarget)) @compileError("complement cotarget must be a shape, not a Layout");
+
+    const FPlan = FilterPlan(L);
+    const F = FPlan.Out;
+    const MulIdx = if (F.Index == u64 or hasU64Leaf(Cotarget) or staticLeavesExceedU32(Cotarget)) u64 else u32;
+
+    if (isAllBroadcast(F)) {
+        const CoalS = CoalesceShapeType(MulIdx, Cotarget);
+        const OutD = if (isIntType(CoalS) and CoalS.value == 1) Int(0) else Int(1);
+        const OutL = Layout(CoalS, OutD);
+        return struct {
+            const Out = OutL;
+            fn apply(_: L, cotarget: Cotarget) Out {
+                return .{
+                    .shape = evalCoalesceShape(MulIdx, cotarget),
+                    .stride = .{},
+                };
+            }
+        };
+    }
+
+    const f_rank = countFlatLeaves(F.Shape);
+    if (f_rank > 1 and !isStaticType(F.Stride)) {
+        @compileError("complement with multi-mode filtered layout requires all strides to be static Int(v)");
+    }
+
+    const FlatFS = FlatTupleType(F.Shape);
+    const FlatFD = FlatTupleType(F.Stride);
+    const fs_types = @typeInfo(FlatFS).@"struct".field_types;
+    const fd_types = @typeInfo(FlatFD).@"struct".field_types;
+
+    const sorted_order: [f_rank]usize = comptime blk: {
+        var order: [f_rank]usize = undefined;
+        for (0..f_rank) |i| order[i] = i;
+        if (f_rank > 1) {
+            var i: usize = 1;
+            while (i < f_rank) : (i += 1) {
+                const key = order[i];
+                const key_d = fd_types[key].value;
+                var j: usize = i;
+                while (j > 0 and fd_types[order[j - 1]].value > key_d) : (j -= 1) {
+                    order[j] = order[j - 1];
+                }
+                order[j] = key;
+            }
+        }
+        break :blk order;
+    };
+
+    const cot_leaves = countFlatLeaves(Cotarget);
+    const FlatCot = FlatTupleType(Cotarget);
+    const cot_types = @typeInfo(FlatCot).@"struct".field_types;
+
+    const total_modes = f_rank + 1;
+    const plan = comptime blk: {
+        var raw_s: [total_modes]type = undefined;
+        var raw_d: [total_modes]type = undefined;
+        var curr_d_T: type = Int(1);
+
+        for (0..f_rank) |idx_pos| {
+            const orig = sorted_order[idx_pos];
+            const S_i = fs_types[orig];
+            const D_i = fd_types[orig];
+            if (isIntType(D_i)) {
+                if (D_i.value <= 0) @compileError("complement requires positive strides after filter");
+                if (isIntType(curr_d_T) and @rem(D_i.value, curr_d_T.value) != 0) {
+                    @compileError(std.fmt.comptimePrint(
+                        "complement requires stride divisibility: stride {d} is not divisible by {d}",
+                        .{ D_i.value, curr_d_T.value },
+                    ));
+                }
+            }
+            raw_s[idx_pos] = DivType(MulIdx, D_i, curr_d_T);
+            raw_d[idx_pos] = curr_d_T;
+            curr_d_T = MulType(MulIdx, D_i, S_i);
+        }
+
+        // Running-divisor ceilDiv(cotarget, curr_d), coalesced into one residual extent.
+        var q_T: type = curr_d_T;
+        var res_s_T: type = Int(1);
+        for (0..cot_leaves) |c_i| {
+            const A_i = cot_types[c_i];
+            const step_s = CeilDivType(MulIdx, A_i, q_T);
+            q_T = CeilDivType(MulIdx, q_T, A_i);
+            res_s_T = MulType(MulIdx, res_s_T, step_s);
+        }
+        raw_s[f_rank] = res_s_T;
+        raw_d[f_rank] = if (isIntType(res_s_T) and res_s_T.value == 1) Int(0) else curr_d_T;
+
+        const RawL = Layout(unwrapOrTuple(&raw_s), unwrapOrTuple(&raw_d));
+        break :blk .{
+            .RawL = RawL,
+            .raw_s = raw_s,
+            .raw_d = raw_d,
+        };
+    };
+
+    const Coal = CoalescePlan(plan.RawL);
+
+    return struct {
+        const Out = Coal.Out;
+
+        fn apply(l: L, cotarget: Cotarget) Out {
+            const f = FPlan.apply(l);
+            const flat_fs = flattenValues(f.shape);
+            const flat_fd = flattenValues(f.stride);
+            const flat_cot = flattenValues(cotarget);
+
+            var out_s: [total_modes]MulIdx = undefined;
+            var out_d: [total_modes]MulIdx = undefined;
+            var curr_d: MulIdx = 1;
+
+            inline for (0..f_rank) |idx_pos| {
+                const orig = sorted_order[idx_pos];
+                const s_val = flat_fs[orig];
+                const d_val = flat_fd[orig];
+                const s_num: MulIdx = if (comptime isIntType(@TypeOf(s_val))) @intCast(@TypeOf(s_val).value) else @as(MulIdx, s_val);
+                const d_num: MulIdx = if (comptime isIntType(@TypeOf(d_val))) @intCast(@TypeOf(d_val).value) else @as(MulIdx, d_val);
+                std.debug.assert(s_num > 0);
+                std.debug.assert(d_num > 0);
+                std.debug.assert(d_num % curr_d == 0);
+                out_s[idx_pos] = d_num / curr_d;
+                out_d[idx_pos] = curr_d;
+                curr_d = d_num * s_num;
+            }
+
+            var q: MulIdx = curr_d;
+            var res_s: MulIdx = 1;
+            inline for (0..cot_leaves) |c_i| {
+                const a_val = flat_cot[c_i];
+                const a_num: MulIdx = if (comptime isIntType(@TypeOf(a_val))) @intCast(@TypeOf(a_val).value) else @as(MulIdx, a_val);
+                std.debug.assert(a_num > 0);
+                const step_s = a_num / q + @intFromBool(a_num % q != 0);
+                q = q / a_num + @intFromBool(q % a_num != 0);
+                res_s *= step_s;
+            }
+            out_s[f_rank] = res_s;
+            out_d[f_rank] = if (comptime isIntType(plan.raw_s[f_rank]) and plan.raw_s[f_rank].value == 1) 0 else curr_d;
+
+            var raw_shape: plan.RawL.Shape = undefined;
+            var raw_stride: plan.RawL.Stride = undefined;
+            inline for (0..total_modes) |m| {
+                raw_shape[m] = if (comptime isIntType(plan.raw_s[m])) .{} else @intCast(out_s[m]);
+                raw_stride[m] = if (comptime isIntType(plan.raw_d[m])) .{} else @intCast(out_d[m]);
+            }
+
+            return Coal.apply(.{ .shape = raw_shape, .stride = raw_stride });
+        }
+    };
+}
+
+fn LogicalDividePlan(comptime L: type, comptime Tiler: type) type {
+    @setEvalBranchQuota(30_000);
+    if (!isLayoutType(L)) @compileError("logicalDivide expects a plain Layout, got " ++ @typeName(L));
+    validateTilerNoComptimeIntOrAll(Tiler, "logicalDivide tiler");
+
+    if (isLayoutType(Tiler)) {
+        const CoalL = CoalescePlan(L);
+        const Comp = ComplementPlan(Tiler, CoalL.Out.Shape);
+        const Combined = Layout(
+            @Tuple(&.{ Tiler.Shape, Comp.Out.Shape }),
+            @Tuple(&.{ Tiler.Stride, Comp.Out.Stride }),
+        );
+        const Cmp = ComposePlan(L, Combined);
+        return struct {
+            const Out = Cmp.Out;
+            fn apply(l: L, tiler: Tiler) Out {
+                const coal_l = CoalL.apply(l);
+                const comp = Comp.apply(tiler, coal_l.shape);
+                const combined: Combined = .{
+                    .shape = .{ tiler.shape, comp.shape },
+                    .stride = .{ tiler.stride, comp.stride },
+                };
+                return Cmp.apply(l, combined);
+            }
+        };
+    }
+
+    if (isScalarInt(Tiler)) {
+        const Sub = LogicalDividePlan(L, Layout(Tiler, Int(1)));
+        return struct {
+            const Out = Sub.Out;
+            fn apply(l: L, tiler: Tiler) Out {
+                return Sub.apply(l, layout_mod.makeLayout(tiler, Int(1){}));
+            }
+        };
+    }
+
+    const t_types = @typeInfo(Tiler).@"struct".field_types;
+    const t_len = t_types.len;
+    if (t_len > L.rank) {
+        @compileError(std.fmt.comptimePrint(
+            "logicalDivide tuple tiler rank ({d}) exceeds layout rank ({d})",
+            .{ t_len, L.rank },
+        ));
+    }
+
+    const total_rank = L.rank;
+    const plan = comptime blk: {
+        var sub_s: [total_rank]type = undefined;
+        var sub_d: [total_rank]type = undefined;
+        for (0..t_len) |i| {
+            const ModeL = @TypeOf(@as(L, undefined).mode(i));
+            const Sub = LogicalDividePlan(ModeL, t_types[i]);
+            sub_s[i] = Sub.Out.Shape;
+            sub_d[i] = Sub.Out.Stride;
+        }
+        for (t_len..total_rank) |i| {
+            const ModeL = @TypeOf(@as(L, undefined).mode(i));
+            sub_s[i] = ModeL.Shape;
+            sub_d[i] = ModeL.Stride;
+        }
+        break :blk .{
+            .OutS = unwrapOrTuple(&sub_s),
+            .OutD = unwrapOrTuple(&sub_d),
+        };
+    };
+
+    return struct {
+        const Out = Layout(plan.OutS, plan.OutD);
+        fn apply(l: L, tiler: Tiler) Out {
+            if (comptime total_rank == 1) {
+                const sub = logicalDivide(l.mode(0), tiler[0]);
+                return .{ .shape = sub.shape, .stride = sub.stride };
+            }
+            var out_s: plan.OutS = undefined;
+            var out_d: plan.OutD = undefined;
+            inline for (0..t_len) |i| {
+                const sub = logicalDivide(l.mode(i), tiler[i]);
+                out_s[i] = sub.shape;
+                out_d[i] = sub.stride;
+            }
+            inline for (t_len..total_rank) |i| {
+                const m = l.mode(i);
+                out_s[i] = m.shape;
+                out_d[i] = m.stride;
+            }
+            return .{ .shape = out_s, .stride = out_d };
+        }
+    };
+}
+
+/// Splits `layout` into `(Tile, Rest)` modes.
+pub fn logicalDivide(l: anytype, tiler: anytype) LogicalDividePlan(@TypeOf(l), @TypeOf(tiler)).Out {
+    return LogicalDividePlan(@TypeOf(l), @TypeOf(tiler)).apply(l, tiler);
+}
+
+/// Recursively unzips a `logicalDivide` result guided by `Tiler`'s tuple hierarchy.
+fn Zip2ByPlan(comptime DivL: type, comptime Tiler: type) type {
+    if (!isTuple(Tiler)) {
+        const ds = @typeInfo(DivL.Shape).@"struct".field_types;
+        const dd = @typeInfo(DivL.Stride).@"struct".field_types;
+        return struct {
+            const TileS = ds[0];
+            const TileD = dd[0];
+            const RestS = ds[1];
+            const RestD = dd[1];
+            fn unzip(d: DivL) struct { ts: TileS, td: TileD, rs: RestS, rd: RestD } {
+                return .{ .ts = d.shape[0], .td = d.stride[0], .rs = d.shape[1], .rd = d.stride[1] };
+            }
+        };
+    }
+
+    const t_types = @typeInfo(Tiler).@"struct".field_types;
+    const t_len = t_types.len;
+    const total_rank = DivL.rank;
+
+    if (total_rank == 1) {
+        // 1-mode layout with 1-tuple tiler: DivL is already the result of mode 0.
+        return Zip2ByPlan(DivL, t_types[0]);
+    }
+
+    const DivS = @typeInfo(DivL.Shape).@"struct".field_types;
+    const DivD = @typeInfo(DivL.Stride).@"struct".field_types;
+
+    const plan = comptime blk: {
+        var tile_s: [t_len]type = undefined;
+        var tile_d: [t_len]type = undefined;
+        var rest_s: [total_rank]type = undefined;
+        var rest_d: [total_rank]type = undefined;
+
+        for (0..t_len) |i| {
+            const Sub = Zip2ByPlan(Layout(DivS[i], DivD[i]), t_types[i]);
+            tile_s[i] = Sub.TileS;
+            tile_d[i] = Sub.TileD;
+            rest_s[i] = Sub.RestS;
+            rest_d[i] = Sub.RestD;
+        }
+        for (t_len..total_rank) |i| {
+            rest_s[i] = DivS[i];
+            rest_d[i] = DivD[i];
+        }
+
+        break :blk .{
+            .TileS = unwrapOrTuple(&tile_s),
+            .TileD = unwrapOrTuple(&tile_d),
+            .RestS = unwrapOrTuple(&rest_s),
+            .RestD = unwrapOrTuple(&rest_d),
+        };
+    };
+
+    return struct {
+        const TileS = plan.TileS;
+        const TileD = plan.TileD;
+        const RestS = plan.RestS;
+        const RestD = plan.RestD;
+
+        fn unzip(d: DivL) struct { ts: TileS, td: TileD, rs: RestS, rd: RestD } {
+            var ts: TileS = undefined;
+            var td: TileD = undefined;
+            var rs: RestS = undefined;
+            var rd: RestD = undefined;
+            inline for (0..t_len) |i| {
+                const Sub = Zip2ByPlan(Layout(DivS[i], DivD[i]), t_types[i]);
+                const r = Sub.unzip(.{ .shape = d.shape[i], .stride = d.stride[i] });
+                if (comptime t_len == 1) {
+                    ts = r.ts;
+                    td = r.td;
+                } else {
+                    ts[i] = r.ts;
+                    td[i] = r.td;
+                }
+                rs[i] = r.rs;
+                rd[i] = r.rd;
+            }
+            inline for (t_len..total_rank) |i| {
+                rs[i] = d.shape[i];
+                rd[i] = d.stride[i];
+            }
+            return .{ .ts = ts, .td = td, .rs = rs, .rd = rd };
+        }
+    };
+}
+
+fn ZippedDividePlan(comptime L: type, comptime Tiler: type) type {
+    @setEvalBranchQuota(30_000);
+    const Div = LogicalDividePlan(L, Tiler);
+    const Zip = Zip2ByPlan(Div.Out, Tiler);
+    const OutL = Layout(@Tuple(&.{ Zip.TileS, Zip.RestS }), @Tuple(&.{ Zip.TileD, Zip.RestD }));
+    return struct {
+        const Out = OutL;
+        fn apply(l: L, tiler: Tiler) Out {
+            const d = Div.apply(l, tiler);
+            const z = Zip.unzip(d);
+            return .{
+                .shape = .{ z.ts, z.rs },
+                .stride = .{ z.td, z.rd },
+            };
+        }
+    };
+}
+
+/// Regroups `logicalDivide(layout, tiler)` into `((Tile_0, ...), (Rest_0, ..., trailing))`.
+pub fn zippedDivide(l: anytype, tiler: anytype) ZippedDividePlan(@TypeOf(l), @TypeOf(tiler)).Out {
+    return ZippedDividePlan(@TypeOf(l), @TypeOf(tiler)).apply(l, tiler);
+}
+
+fn RepeatAllType(comptime n: usize) type {
+    if (n == 1) return All;
+    return @Tuple(&@as([n]type, @splat(All)));
+}
+
+fn repeatAllVal(comptime n: usize) RepeatAllType(n) {
+    if (comptime n == 1) return all;
+    var out: RepeatAllType(n) = undefined;
+    inline for (0..n) |i| out[i] = all;
+    return out;
+}
+
+fn PadRestCoordType(comptime RestShape: type, comptime Coord: type) type {
+    if (!isTuple(RestShape)) {
+        // Normalize singleton tuple coordinate when rest is scalar.
+        if (isTuple(Coord)) {
+            const c_types = @typeInfo(Coord).@"struct".field_types;
+            if (c_types.len == 1) return c_types[0];
+        }
+        return Coord;
+    }
+    if (!isTuple(Coord)) return Coord; // bare `all` preserves rest subtree; scalar indexes rest flatly
+    const rest_rank = @typeInfo(RestShape).@"struct".field_types.len;
+    const c_types = @typeInfo(Coord).@"struct".field_types;
+    if (c_types.len > rest_rank) {
+        @compileError(std.fmt.comptimePrint(
+            "localTile coord rank ({d}) exceeds rest rank ({d})",
+            .{ c_types.len, rest_rank },
+        ));
+    }
+    if (c_types.len == rest_rank) return Coord;
+    var out: [rest_rank]type = undefined;
+    for (0..c_types.len) |i| out[i] = c_types[i];
+    for (c_types.len..rest_rank) |i| out[i] = All;
+    return @Tuple(&out);
+}
+
+fn padRestCoord(comptime RestShape: type, coord: anytype) PadRestCoordType(RestShape, @TypeOf(coord)) {
+    const C = @TypeOf(coord);
+    if (comptime !isTuple(RestShape)) {
+        if (comptime isTuple(C)) {
+            const c_len = @typeInfo(C).@"struct".field_types.len;
+            if (comptime c_len == 1) return coord[0];
+        }
+        return coord;
+    }
+    if (comptime !isTuple(C)) return coord;
+    const rest_rank = @typeInfo(RestShape).@"struct".field_types.len;
+    const c_len = @typeInfo(C).@"struct".field_types.len;
+    if (comptime c_len == rest_rank) return coord;
+    var out: PadRestCoordType(RestShape, C) = undefined;
+    inline for (0..c_len) |i| out[i] = coord[i];
+    inline for (c_len..rest_rank) |i| out[i] = all;
+    return out;
+}
+
+fn LocalTilePlan(comptime L: type, comptime Tiler: type, comptime TileCoord: type) type {
+    @setEvalBranchQuota(30_000);
+    const Z = ZippedDividePlan(L, Tiler);
+    const ZOut = Z.Out;
+    const z_shapes = @typeInfo(ZOut.Shape).@"struct".field_types;
+    const tile_rank = if (isTuple(z_shapes[0])) @typeInfo(z_shapes[0]).@"struct".field_types.len else 1;
+    const PaddedCoord = PadRestCoordType(z_shapes[1], TileCoord);
+    const SliceCoord = @Tuple(&.{ RepeatAllType(tile_rank), PaddedCoord });
+    const OutType = layout_mod.SliceWithOffsetReturn(ZOut, SliceCoord);
+
+    return struct {
+        const Out = OutType;
+        fn apply(l: L, tiler: Tiler, tile_coord: TileCoord) Out {
+            const z = Z.apply(l, tiler);
+            const padded = padRestCoord(z_shapes[1], tile_coord);
+            return z.sliceWithOffset(.{ repeatAllVal(tile_rank), padded });
+        }
+    };
+}
+
+/// Extracts one CTA's tile layout + linear offset from `layout`:
+/// `zippedDivide(layout, tiler).sliceWithOffset(.{ repeatAll(tile_rank), tile_coord })`.
+pub fn localTile(
+    l: anytype,
+    tiler: anytype,
+    tile_coord: anytype,
+) LocalTilePlan(@TypeOf(l), @TypeOf(tiler), @TypeOf(tile_coord)).Out {
+    return LocalTilePlan(@TypeOf(l), @TypeOf(tiler), @TypeOf(tile_coord)).apply(l, tiler, tile_coord);
+}
+
+fn staticProduct(comptime S: type) comptime_int {
+    if (isIntType(S)) return S.value;
+    const types = @typeInfo(S).@"struct".field_types;
+    var prod: comptime_int = 1;
+    inline for (types) |FieldT| {
+        prod *= staticProduct(FieldT);
+    }
+    return prod;
+}
+
+fn ProductEachType(comptime S: type) type {
+    if (!isTuple(S)) return Int(staticProduct(S));
+    const types = @typeInfo(S).@"struct".field_types;
+    var out: [types.len]type = undefined;
+    inline for (types, 0..) |FieldT, i| {
+        out[i] = Int(staticProduct(FieldT));
+    }
+    return @Tuple(&out);
+}
+
+fn LocalPartitionPlan(comptime L: type, comptime ThreadLayout: type) type {
+    @setEvalBranchQuota(30_000);
+    if (!isLayoutType(L)) @compileError("localPartition expects a plain Layout, got " ++ @typeName(L));
+    if (!isLayoutType(ThreadLayout)) @compileError("localPartition thread_layout must be a plain Layout");
+    if (!ThreadLayout.is_static) @compileError("localPartition requires a static compact bijective thread_layout");
+
+    const TilerT = ProductEachType(ThreadLayout.Shape);
+    const Z = ZippedDividePlan(L, TilerT);
+    const ZOut = Z.Out;
+    const z_shapes = @typeInfo(ZOut.Shape).@"struct".field_types;
+    const rest_rank = if (isTuple(z_shapes[1])) @typeInfo(z_shapes[1]).@"struct".field_types.len else 1;
+    const ThrCoord = @TypeOf(@as(ThreadLayout, undefined).getFlatCoord(0));
+    const SliceCoord = @Tuple(&.{ ThrCoord, RepeatAllType(rest_rank) });
+    const OutType = layout_mod.SliceWithOffsetReturn(ZOut, SliceCoord);
+
+    return struct {
+        const Out = OutType;
+        fn apply(l: L, thread_layout: ThreadLayout, tid: u32) Out {
+            const z = Z.apply(l, int.staticValue(TilerT));
+            const thr_coord = thread_layout.getFlatCoord(@as(ThreadLayout.Index, tid));
+            return z.sliceWithOffset(.{ thr_coord, repeatAllVal(rest_rank) });
+        }
+    };
+}
+
+/// Tiles `layout` by `productEach(thread_layout.shape)` and slices at
+/// `.{ thread_layout.getFlatCoord(tid), repeatAll(rest_rank) }` -> `.{ .layout, .offset }`.
+pub fn localPartition(
+    l: anytype,
+    thread_layout: anytype,
+    tid: u32,
+) LocalPartitionPlan(@TypeOf(l), @TypeOf(thread_layout)).Out {
+    return LocalPartitionPlan(@TypeOf(l), @TypeOf(thread_layout)).apply(l, thread_layout, tid);
+}
+
 test "coalesce merges hierarchical contiguous modes" {
     const H = layout_mod.StaticLayout(.{ .{ 4, 4 }, 8 }, .{ .{ 1, 4 }, 16 }){};
     try std.testing.expect(@TypeOf(coalesce(H)) == layout_mod.StaticLayout(128, 1));
@@ -707,4 +1354,125 @@ test "compose widens runtime stride products to u64 and avoids extended-shape ov
     _ = &huge_m;
     const HugeBC = makeLayout(.{ huge_m, Int(1){} }, .{ Int(0){}, Int(0){} });
     try std.testing.expect(@TypeOf(compose(HugeBC, StaticLayout(4, 1){})) == StaticLayout(4, 0));
+}
+
+test "FilterPlan strips broadcast modes and collapses all-broadcast to 1:0" {
+    const StaticLayout = layout_mod.StaticLayout;
+    const B = StaticLayout(.{ 4, 8, 2 }, .{ 1, 0, 4 }){};
+    try std.testing.expect(@TypeOf(FilterPlan(@TypeOf(B)).apply(B)) == StaticLayout(8, 1));
+    const AllB = StaticLayout(.{ 4, 8 }, .{ 0, 0 }){};
+    try std.testing.expect(@TypeOf(FilterPlan(@TypeOf(AllB)).apply(AllB)) == StaticLayout(1, 0));
+}
+
+test "ComplementPlan handles contiguous, strided, all-broadcast, and unsorted layouts" {
+    const StaticLayout = layout_mod.StaticLayout;
+    const StaticColMajor = layout_mod.StaticColMajor;
+
+    const L1 = StaticLayout(4, 1){};
+    try std.testing.expect(@TypeOf(ComplementPlan(@TypeOf(L1), Int(24)).apply(L1, Int(24){})) == StaticLayout(6, 4));
+
+    const L2 = StaticLayout(4, 2){};
+    try std.testing.expect(@TypeOf(ComplementPlan(@TypeOf(L2), Int(24)).apply(L2, Int(24){})) == StaticLayout(.{ 2, 3 }, .{ 1, 8 }));
+
+    const AllB = StaticLayout(.{ 4, 8 }, .{ 0, 0 }){};
+    const Cot = .{ Int(4){}, Int(8){} };
+    try std.testing.expect(@TypeOf(ComplementPlan(@TypeOf(AllB), @TypeOf(Cot)).apply(AllB, Cot)) == StaticColMajor(32));
+
+    const Unsorted = StaticLayout(.{ 2, 4 }, .{ 4, 1 }){};
+    try std.testing.expect(@TypeOf(ComplementPlan(@TypeOf(Unsorted), Int(32)).apply(Unsorted, Int(32){})) == StaticLayout(4, 8));
+}
+
+test "ComplementPlan coalesces dynamic cotargets" {
+    const StaticLayout = layout_mod.StaticLayout;
+    var d8: u32 = 8;
+    var d3: u32 = 3;
+    _ = .{ &d8, &d3 };
+    const L1 = StaticLayout(4, 1){};
+    const C5 = ComplementPlan(@TypeOf(L1), @TypeOf(.{ d8, d3 })).apply(L1, .{ d8, d3 });
+    try std.testing.expectEqual(@as(usize, 1), @TypeOf(C5).rank);
+    try std.testing.expectEqual(@as(u32, 6), C5.shape);
+    try std.testing.expect(@TypeOf(C5.stride) == Int(4));
+}
+
+test "logicalDivide avoids u32 ceil overflow on maxInt(u32) extent" {
+    var max32: u32 = std.math.maxInt(u32);
+    _ = &max32;
+    const DivMax = logicalDivide(layout_mod.makeLayout(max32, Int(1){}), Int(2){});
+    try std.testing.expectEqual(@as(u32, 0x8000_0000), DivMax.shape[1]);
+    try std.testing.expect(@TypeOf(DivMax.stride[1]) == Int(2));
+}
+
+test "localTile tiles dynamic global matrix with partial K tail" {
+    const makeLayout = layout_mod.makeLayout;
+    var m: u32 = 300;
+    var k: u32 = 100;
+    var cta_m: u32 = 1;
+    _ = .{ &m, &k, &cta_m };
+
+    const gA_layout = makeLayout(.{ m, k }, .{ @as(u64, k), Int(1){} });
+    const gA_cta = localTile(gA_layout, .{ Int(128){}, Int(32){} }, .{ cta_m, all });
+    try std.testing.expect(@TypeOf(gA_cta.layout.shape[0]) == Int(128));
+    try std.testing.expect(@TypeOf(gA_cta.layout.shape[1]) == Int(32));
+    try std.testing.expectEqual(@as(u32, 4), gA_cta.layout.shape[2]);
+    try std.testing.expectEqual(@as(u64, 128 * 100), gA_cta.offset);
+    try std.testing.expectEqual(@as(u64, 3 * 100 + 2 * 32 + 5), gA_cta.layout.crd2idx(.{ 3, 5, 2 }));
+}
+
+test "localTile pads short tile_coord and supports bare all and flat rest coords" {
+    const StaticRowMajor = layout_mod.StaticRowMajor;
+    const A3 = StaticRowMajor(.{ 128, 32, 4 }){};
+    const A3_t = localTile(A3, .{ Int(64){}, Int(16){} }, .{ 1, 1 });
+    try std.testing.expectEqual(@as(usize, 3), @TypeOf(A3_t.layout).rank);
+    try std.testing.expect(@TypeOf(A3_t.layout.shape[0]) == Int(64));
+    try std.testing.expect(@TypeOf(A3_t.layout.shape[1]) == Int(16));
+    try std.testing.expect(@TypeOf(A3_t.layout.shape[2]) == Int(4));
+    try std.testing.expectEqual(A3.crd2idx(.{ 64 + 3, 16 + 5, 2 }), A3_t.offset + A3_t.layout.crd2idx(.{ 3, 5, 2 }));
+
+    const LT_all = localTile(StaticRowMajor(.{ 8, 8 }){}, .{ Int(4){}, Int(4){} }, all);
+    try std.testing.expectEqual(@as(usize, 3), @TypeOf(LT_all.layout).rank);
+    const LT_flat = localTile(StaticRowMajor(.{ 8, 8 }){}, .{ Int(4){}, Int(4){} }, 3);
+    try std.testing.expectEqual(@as(u32, 4 * 8 + 4), LT_flat.offset);
+    const LT_1d = localTile(StaticRowMajor(16){}, Int(4){}, .{2});
+    try std.testing.expectEqual(@as(u32, 8), LT_1d.offset);
+}
+
+test "zippedDivide regroups nested tuple tilers" {
+    const NestedL = layout_mod.StaticRowMajor(.{ .{ 8, 12 }, 5 }){};
+    const ZNested = zippedDivide(NestedL, .{ .{ Int(2){}, Int(3){} }, Int(5){} });
+    try std.testing.expect(@TypeOf(ZNested.shape) == @Tuple(&.{
+        @Tuple(&.{ @Tuple(&.{ Int(2), Int(3) }), Int(5) }),
+        @Tuple(&.{ @Tuple(&.{ Int(4), Int(4) }), Int(1) }),
+    }));
+}
+
+test "localPartition distributes tiles across flat, hierarchical, 1D, and partial-rank threads" {
+    const StaticLayout = layout_mod.StaticLayout;
+    const StaticRowMajor = layout_mod.StaticRowMajor;
+
+    const tile_vec = StaticRowMajor(.{ 128, 4 }){};
+    const Thr = StaticRowMajor(.{ 64, 4 }){};
+    for (0..256) |tid_usize| {
+        const tid: u32 = @intCast(tid_usize);
+        const part = localPartition(tile_vec, Thr, tid);
+        try std.testing.expect(@TypeOf(part.layout) == StaticLayout(.{ 2, 1 }, .{ 256, 0 }));
+        const row0 = tid / 4;
+        const col0 = tid % 4;
+        try std.testing.expectEqual(tile_vec.crd2idx(.{ row0, col0 }), part.offset + part.layout.crd2idx(.{ 0, 0 }));
+        try std.testing.expectEqual(tile_vec.crd2idx(.{ row0 + 64, col0 }), part.offset + part.layout.crd2idx(.{ 1, 0 }));
+    }
+
+    const HThr = StaticRowMajor(.{ .{ 2, 4 }, 8 }){};
+    const Tile16 = StaticRowMajor(.{ 16, 16 }){};
+    const hpart = localPartition(Tile16, HThr, 17);
+    const fc = HThr.getFlatCoord(17);
+    try std.testing.expectEqual(Tile16.crd2idx(.{ fc[0], fc[1] }), hpart.offset + hpart.layout.crd2idx(.{ 0, 0 }));
+    try std.testing.expectEqual(Tile16.crd2idx(.{ fc[0] + 8, fc[1] + 8 }), hpart.offset + hpart.layout.crd2idx(.{ 1, 1 }));
+
+    const P1 = localPartition(StaticRowMajor(16){}, StaticRowMajor(4){}, 2);
+    try std.testing.expectEqual(@as(u32, 2), P1.offset);
+    try std.testing.expect(@TypeOf(P1.layout) == StaticLayout(4, 4));
+
+    const P3 = localPartition(StaticRowMajor(.{ 8, 8, 3 }){}, StaticRowMajor(.{ 4, 4 }){}, 5);
+    try std.testing.expectEqual(@as(usize, 3), @TypeOf(P3.layout).rank);
+    try std.testing.expectEqual((StaticRowMajor(.{ 8, 8, 3 }){}).crd2idx(.{ 1, 1, 2 }), P3.offset + P3.layout.crd2idx(.{ 0, 0, 2 }));
 }

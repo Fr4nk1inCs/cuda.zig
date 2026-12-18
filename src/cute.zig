@@ -17,6 +17,10 @@ pub const makeRowMajor = layout.makeRowMajor;
 pub const makeColMajor = layout.makeColMajor;
 pub const coalesce = algebra.coalesce;
 pub const compose = algebra.compose;
+pub const logicalDivide = algebra.logicalDivide;
+pub const zippedDivide = algebra.zippedDivide;
+pub const localTile = algebra.localTile;
+pub const localPartition = algebra.localPartition;
 pub const Swizzle = swizzle.Swizzle;
 pub const Tensor = tensor.Tensor;
 

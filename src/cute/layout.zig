@@ -12,13 +12,12 @@ const CanonicalTuple = int.CanonicalTuple;
 const canonicalize = int.canonicalize;
 const staticValue = int.staticValue;
 
+const LayoutMarker = struct {};
 pub fn isLayoutType(comptime T: type) bool {
     return switch (@typeInfo(T)) {
         .@"struct" => |s| !s.is_tuple and
-            @hasDecl(T, "Shape") and
-            @hasDecl(T, "Stride") and
             @hasDecl(T, "is_plain_layout") and
-            T == Layout(T.Shape, T.Stride),
+            T.is_plain_layout == LayoutMarker,
         else => false,
     };
 }
@@ -513,6 +512,10 @@ fn SlicePlanTypes(comptime CS: type, comptime CD: type, comptime C: type) struct
     return .{ .Shape = @Tuple(&ks), .Stride = @Tuple(&kd) };
 }
 
+pub fn SliceWithOffsetReturn(comptime L: type, comptime C: type) type {
+    return SliceResultType(L.Shape, L.Stride, C, L.Index);
+}
+
 fn SliceResultType(comptime CS: type, comptime CD: type, comptime C: type, comptime Idx: type) type {
     const plan = SlicePlanTypes(CS, CD, C);
     return struct {
@@ -648,7 +651,7 @@ fn LayoutImpl(comptime CS: type, comptime CD: type) type {
             const Self = @This();
             const M = LayoutMethods(Self, CS, CD);
 
-            pub const is_plain_layout = true;
+            pub const is_plain_layout = LayoutMarker;
             pub const Shape = CS;
             pub const Stride = CD;
             pub const Index = Idx;
@@ -672,7 +675,7 @@ fn LayoutImpl(comptime CS: type, comptime CD: type) type {
             const Self = @This();
             const M = LayoutMethods(Self, CS, CD);
 
-            pub const is_plain_layout = true;
+            pub const is_plain_layout = LayoutMarker;
             pub const Shape = CS;
             pub const Stride = CD;
             pub const Index = Idx;
