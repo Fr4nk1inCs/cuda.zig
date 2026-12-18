@@ -1,5 +1,6 @@
 const int = @import("cute/int.zig");
 pub const layout = @import("cute/layout.zig");
+const algebra = @import("cute/algebra.zig");
 pub const swizzle = @import("cute/swizzle.zig");
 pub const tensor = @import("cute/tensor.zig");
 
@@ -14,12 +15,15 @@ pub const StaticColMajor = layout.StaticColMajor;
 pub const makeLayout = layout.makeLayout;
 pub const makeRowMajor = layout.makeRowMajor;
 pub const makeColMajor = layout.makeColMajor;
+pub const coalesce = algebra.coalesce;
+pub const compose = algebra.compose;
 pub const Swizzle = swizzle.Swizzle;
 pub const Tensor = tensor.Tensor;
 
 test {
     _ = int;
     _ = layout;
+    _ = algebra;
     _ = swizzle;
     _ = tensor;
 }
