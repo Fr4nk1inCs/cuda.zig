@@ -1,6 +1,9 @@
 const std = @import("std");
 const int = @import("int.zig");
 const layout_mod = @import("layout.zig");
+const swizzle_mod = @import("swizzle.zig");
+const composed_mod = @import("composed_layout.zig");
+const isComposedLayout = composed_mod.isComposedLayout;
 
 const Int = int.Int;
 const All = int.All;
@@ -473,8 +476,20 @@ fn ComposeLayoutTreePlan(comptime FlatLhs: type, comptime S_b: type, comptime D_
 
 fn ComposePlan(comptime A: type, comptime B: type) type {
     @setEvalBranchQuota(20_000);
+    if (isComposedLayout(A)) {
+        if (isComposedLayout(B)) {
+            @compileError("compose RHS must be a plain Layout, scalar, or tuple tiler (composed RHS is not supported)");
+        }
+        const Sub = ComposePlan(A.InnerType, B);
+        return struct {
+            const Out = composed_mod.ComposedLayout(A.OuterType, A.Offset, Sub.Out);
+            fn apply(a: A, b: B) Out {
+                return composed_mod.makeComposedLayout(A.OuterType, a.offset, Sub.apply(a.inner, b));
+            }
+        };
+    }
     if (!isLayoutType(A)) {
-        @compileError("compose LHS must be a Layout, got " ++ @typeName(A));
+        @compileError("compose LHS must be a Layout or ComposedLayout, got " ++ @typeName(A));
     }
     if (B == comptime_int) {
         @compileError("raw comptime_int is not allowed in compose RHS; use Int(v){} for static or @as(u32, v) for dynamic");
@@ -1120,6 +1135,16 @@ fn padRestCoord(comptime RestShape: type, coord: anytype) PadRestCoordType(RestS
 
 fn LocalTilePlan(comptime L: type, comptime Tiler: type, comptime TileCoord: type) type {
     @setEvalBranchQuota(100_000);
+    if (isComposedLayout(L)) {
+        const InnerPlan = LocalTilePlan(L.InnerType, Tiler, TileCoord);
+        const Abs = composed_mod.AbsorbPlan(L, InnerPlan.Out);
+        return struct {
+            const Out = Abs.Out;
+            fn apply(l: L, tiler: Tiler, tile_coord: TileCoord) Out {
+                return Abs.apply(l, InnerPlan.apply(l.inner, tiler, tile_coord));
+            }
+        };
+    }
     const Z = ZippedDividePlan(L, Tiler);
     const ZOut = Z.Out;
     const z_shapes = @typeInfo(ZOut.Shape).@"struct".field_types;
@@ -1170,7 +1195,17 @@ fn ProductEachType(comptime S: type) type {
 
 fn LocalPartitionPlan(comptime L: type, comptime ThreadLayout: type) type {
     @setEvalBranchQuota(100_000);
-    if (!isLayoutType(L)) @compileError("localPartition expects a plain Layout, got " ++ @typeName(L));
+    if (isComposedLayout(L)) {
+        const InnerPlan = LocalPartitionPlan(L.InnerType, ThreadLayout);
+        const Abs = composed_mod.AbsorbPlan(L, InnerPlan.Out);
+        return struct {
+            const Out = Abs.Out;
+            fn apply(l: L, thread_layout: ThreadLayout, tid: u32) Out {
+                return Abs.apply(l, InnerPlan.apply(l.inner, thread_layout, tid));
+            }
+        };
+    }
+    if (!isLayoutType(L)) @compileError("localPartition expects a Layout or ComposedLayout, got " ++ @typeName(L));
     if (!isLayoutType(ThreadLayout)) @compileError("localPartition thread_layout must be a plain Layout");
     if (!ThreadLayout.is_static) @compileError("localPartition requires a static compact bijective thread_layout");
 
@@ -1317,7 +1352,48 @@ fn UpcastTreePlan(comptime S: type, comptime D: type, comptime n: comptime_int) 
 fn UpcastPlan(comptime L: type, comptime n: comptime_int) type {
     @setEvalBranchQuota(20_000);
     if (n < 1) @compileError("upcast requires n >= 1");
-    if (!isLayoutType(L)) @compileError("upcast expects a plain Layout, got " ++ @typeName(L));
+    if (isComposedLayout(L)) {
+        if (n == 1) {
+            return struct {
+                const Out = L;
+                fn apply(l: L) Out {
+                    return l;
+                }
+            };
+        }
+        const NewOuter = swizzle_mod.UpcastSwizzle(L.OuterType, n);
+        const InnerUp = UpcastPlan(L.InnerType, n);
+        const OffT = L.Offset;
+        if (isIntType(OffT)) {
+            if (@rem(OffT.value, n) != 0) {
+                @compileError(std.fmt.comptimePrint(
+                    "upcast({d}) on ComposedLayout requires static offset {d} to be divisible by {d}",
+                    .{ n, OffT.value, n },
+                ));
+            }
+            const NewOffT = Int(@divExact(OffT.value, n));
+            return struct {
+                const Out = composed_mod.ComposedLayout(NewOuter, NewOffT, InnerUp.Out);
+                fn apply(l: L) Out {
+                    return composed_mod.makeComposedLayout(NewOuter, NewOffT{}, InnerUp.apply(l.inner));
+                }
+            };
+        }
+        return struct {
+            const Out = composed_mod.ComposedLayout(NewOuter, OffT, InnerUp.Out);
+            fn apply(l: L) Out {
+                const new_off: OffT = if (comptime n > std.math.maxInt(OffT)) blk: {
+                    std.debug.assert(l.offset == 0);
+                    break :blk 0;
+                } else blk: {
+                    std.debug.assert(l.offset % @as(OffT, n) == 0);
+                    break :blk l.offset / @as(OffT, n);
+                };
+                return composed_mod.makeComposedLayout(NewOuter, new_off, InnerUp.apply(l.inner));
+            }
+        };
+    }
+    if (!isLayoutType(L)) @compileError("upcast expects a Layout or ComposedLayout, got " ++ @typeName(L));
     if (n == 1) {
         return struct {
             const Out = L;
@@ -1420,7 +1496,42 @@ fn evalDowncastTree(
 fn DowncastPlan(comptime L: type, comptime n: comptime_int) type {
     @setEvalBranchQuota(20_000);
     if (n < 1) @compileError("downcast requires n >= 1");
-    if (!isLayoutType(L)) @compileError("downcast expects a plain Layout, got " ++ @typeName(L));
+    if (isComposedLayout(L)) {
+        if (n == 1) {
+            return struct {
+                const Out = L;
+                fn apply(l: L) Out {
+                    return l;
+                }
+            };
+        }
+        const NewOuter = swizzle_mod.DowncastSwizzle(L.OuterType, n);
+        const InnerDown = DowncastPlan(L.InnerType, n);
+        const OffT = L.Offset;
+        if (isIntType(OffT)) {
+            const prod = OffT.value * n;
+            if (prod > std.math.maxInt(u64)) {
+                @compileError("downcast static ComposedLayout offset exceeds u64 range");
+            }
+            const NewOffT = Int(prod);
+            return struct {
+                const Out = composed_mod.ComposedLayout(NewOuter, NewOffT, InnerDown.Out);
+                fn apply(l: L) Out {
+                    return composed_mod.makeComposedLayout(NewOuter, NewOffT{}, InnerDown.apply(l.inner));
+                }
+            };
+        }
+        const OutW = if (OffT == u64 or InnerDown.Out.Index == u64 or n > std.math.maxInt(u32)) u64 else u32;
+        return struct {
+            const Out = composed_mod.ComposedLayout(NewOuter, OutW, InnerDown.Out);
+            fn apply(l: L) Out {
+                const x: OutW = @as(OutW, l.offset);
+                std.debug.assert(x <= std.math.maxInt(OutW) / @as(OutW, n));
+                return composed_mod.makeComposedLayout(NewOuter, x * @as(OutW, n), InnerDown.apply(l.inner));
+            }
+        };
+    }
+    if (!isLayoutType(L)) @compileError("downcast expects a Layout or ComposedLayout, got " ++ @typeName(L));
     if (n == 1) {
         return struct {
             const Out = L;
@@ -1778,4 +1889,80 @@ test "downcast widens Index to u64 when static product exceeds u32" {
     try std.testing.expect(@TypeOf(wide_d).Index == u64);
     try std.testing.expect(@TypeOf(wide_d.shape[1]) == Int(1 << 33));
     try std.testing.expectEqual(@as(u64, 1 << 33), wide_d.stride[0]);
+}
+
+test "ComposedLayout upcast, downcast, and localPartition preserve swizzled indices" {
+    const Sw = swizzle_mod.Swizzle(3, 3, 3);
+    const SmemA = layout_mod.StaticLayout(.{ 128, 32, 4 }, .{ 32, 1, 128 * 32 });
+    const sA = composed_mod.makeComposedLayout(Sw, Int(0){}, SmemA{});
+
+    var stage: u32 = 3;
+    _ = &stage;
+    const sA_stage = sA.slice(.{ all, all, stage });
+    const sA_vec = upcast(sA_stage, 8);
+    try std.testing.expect(@TypeOf(sA_vec).OuterType == swizzle_mod.Swizzle(3, 0, 3));
+    try std.testing.expectEqual(@as(u32, stage * 512), sA_vec.offset);
+
+    const sA_back = downcast(sA_vec, 8);
+    try std.testing.expect(@TypeOf(sA_back).OuterType == Sw);
+    try std.testing.expectEqual(@as(u32, stage * 4096), sA_back.offset);
+    try std.testing.expectEqual(sA_stage.crd2idx(.{ 17, 24 }), sA_back.crd2idx(.{ 17, 24 }));
+
+    const Thr = layout_mod.StaticRowMajor(.{ 64, 4 }){};
+    for (0..256) |tid_u| {
+        const tid: u32 = @intCast(tid_u);
+        const part = localPartition(sA_vec, Thr, tid);
+        try std.testing.expect(@TypeOf(part.offset) == Int(0));
+        const r0 = tid / 4;
+        const c0 = tid % 4;
+        try std.testing.expectEqual(sA.crd2idx(.{ r0, c0 * 8, stage }) / 8, part.layout.crd2idx(.{ 0, 0 }));
+        try std.testing.expectEqual(sA.crd2idx(.{ r0 + 64, c0 * 8, stage }) / 8, part.layout.crd2idx(.{ 1, 0 }));
+    }
+}
+
+test "ComposedLayout compose with tiler and Layout RHS" {
+    const Sw = swizzle_mod.Swizzle(3, 3, 3);
+    const SmemA = layout_mod.StaticLayout(.{ 128, 32, 4 }, .{ 32, 1, 128 * 32 });
+    const sA = composed_mod.makeComposedLayout(Sw, Int(0){}, SmemA{});
+
+    var stage: u32 = 3;
+    _ = &stage;
+    const sA_stage = sA.slice(.{ all, all, stage });
+
+    const comp_tiler = compose(sA_stage, .{ Int(8){}, Int(8){} });
+    try std.testing.expectEqual(sA_stage.crd2idx(.{ 5, 3 }), comp_tiler.crd2idx(.{ 5, 3 }));
+    const B_comp = layout_mod.StaticLayout(.{ 8, 8 }, .{ 1, 128 }){};
+    const comp_layout = compose(sA_stage, B_comp);
+    try std.testing.expectEqual(sA_stage.crd2idx(B_comp.crd2idx(.{ 5, 3 })), comp_layout.crd2idx(.{ 5, 3 }));
+}
+
+test "ComposedLayout localTile absorbs offset with zero displacement" {
+    const Sw = swizzle_mod.Swizzle(3, 3, 3);
+    const SmemA = layout_mod.StaticLayout(.{ 128, 32, 4 }, .{ 32, 1, 128 * 32 });
+    const sA = composed_mod.makeComposedLayout(Sw, Int(0){}, SmemA{});
+
+    var stage: u32 = 3;
+    _ = &stage;
+    const sA_stage = sA.slice(.{ all, all, stage });
+
+    const lt = localTile(sA_stage, .{ Int(64){}, Int(16){} }, .{ 1, 1 });
+    try std.testing.expect(@TypeOf(lt.offset) == Int(0));
+    try std.testing.expectEqual(sA_stage.crd2idx(.{ 64 + 7, 16 + 5 }), lt.layout.crd2idx(.{ 7, 5 }));
+}
+
+test "ComposedLayout upcast and downcast n == 1 identity" {
+    const Sw = swizzle_mod.Swizzle(3, 3, 3);
+    const NonUnit = composed_mod.makeComposedLayout(Sw, Int(0){}, layout_mod.StaticLayout(.{ 4, 8 }, .{ 16, 2 }){});
+    try std.testing.expect(@TypeOf(upcast(NonUnit, 1)) == @TypeOf(NonUnit));
+    try std.testing.expect(@TypeOf(downcast(NonUnit, 1)) == @TypeOf(NonUnit));
+}
+
+test "ComposedLayout downcast widens dynamic offset to u64" {
+    var dyn_off: u32 = 1 << 30;
+    _ = &dyn_off;
+    const WideInner = layout_mod.makeLayout(.{ Int(4){}, Int(1 << 30){} }, .{ Int(1 << 30){}, Int(1){} });
+    const WideComp = composed_mod.makeComposedLayout(swizzle_mod.Swizzle(3, 0, 3), dyn_off, WideInner);
+    const WideDown = downcast(WideComp, 8);
+    try std.testing.expect(@TypeOf(WideDown.offset) == u64);
+    try std.testing.expectEqual(@as(u64, 1 << 33), WideDown.offset);
 }

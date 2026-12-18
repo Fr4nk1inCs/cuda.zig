@@ -2,6 +2,7 @@ const int = @import("cute/int.zig");
 pub const layout = @import("cute/layout.zig");
 const algebra = @import("cute/algebra.zig");
 const swizzle = @import("cute/swizzle.zig");
+const composed_layout = @import("cute/composed_layout.zig");
 pub const tensor = @import("cute/tensor.zig");
 
 pub const Int = int.Int;
@@ -24,6 +25,8 @@ pub const localPartition = algebra.localPartition;
 pub const upcast = algebra.upcast;
 pub const downcast = algebra.downcast;
 pub const Swizzle = swizzle.Swizzle;
+pub const ComposedLayout = composed_layout.ComposedLayout;
+pub const makeComposedLayout = composed_layout.makeComposedLayout;
 pub const Tensor = tensor.Tensor;
 
 test {
@@ -31,5 +34,6 @@ test {
     _ = layout;
     _ = algebra;
     _ = swizzle;
+    _ = composed_layout;
     _ = tensor;
 }
