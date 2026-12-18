@@ -2,10 +2,7 @@ const builtin = @import("builtin");
 
 pub const cute = @import("cute.zig");
 
-pub const ptx = if (builtin.cpu.arch == .nvptx64)
-    @import("ptx.zig")
-else
-    @compileError("`cuda.ptx` is only available on nvptx64 device targets");
+pub const ptx = @import("ptx.zig");
 
 pub const driver = if (builtin.cpu.arch != .nvptx64)
     @import("driver.zig")

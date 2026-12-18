@@ -724,7 +724,18 @@ fn ComplementPlan(comptime L: type, comptime Cotarget: type) type {
 
     const FPlan = FilterPlan(L);
     const F = FPlan.Out;
-    const MulIdx = if (F.Index == u64 or hasU64Leaf(Cotarget) or staticLeavesExceedU32(Cotarget)) u64 else u32;
+    const f_static_curr_exceeds_u32 = comptime blk: {
+        const fs = @typeInfo(FlatTupleType(F.Shape)).@"struct".field_types;
+        const fd = @typeInfo(FlatTupleType(F.Stride)).@"struct".field_types;
+        var exceeds = false;
+        for (fs, fd) |ST, DT| {
+            if (isIntType(ST) and isIntType(DT) and ST.value * DT.value > std.math.maxInt(u32)) {
+                exceeds = true;
+            }
+        }
+        break :blk exceeds;
+    };
+    const MulIdx = if (F.Index == u64 or hasU64Leaf(Cotarget) or staticLeavesExceedU32(Cotarget) or f_static_curr_exceeds_u32) u64 else u32;
 
     if (isAllBroadcast(F)) {
         const CoalS = CoalesceShapeType(MulIdx, Cotarget);
@@ -843,6 +854,7 @@ fn ComplementPlan(comptime L: type, comptime Cotarget: type) type {
                 std.debug.assert(d_num % curr_d == 0);
                 out_s[idx_pos] = d_num / curr_d;
                 out_d[idx_pos] = curr_d;
+                std.debug.assert(d_num <= std.math.maxInt(MulIdx) / s_num);
                 curr_d = d_num * s_num;
             }
 
@@ -967,8 +979,8 @@ pub fn logicalDivide(l: anytype, tiler: anytype) LogicalDividePlan(@TypeOf(l), @
     return LogicalDividePlan(@TypeOf(l), @TypeOf(tiler)).apply(l, tiler);
 }
 
-/// Recursively unzips a `logicalDivide` result guided by `Tiler`'s tuple hierarchy.
-fn Zip2ByPlan(comptime DivL: type, comptime Tiler: type) type {
+/// Recursively unzips a `logicalDivide` result guided by the original layout `OrigL` and `Tiler` hierarchy.
+fn Zip2ByPlan(comptime OrigL: type, comptime DivL: type, comptime Tiler: type) type {
     if (!isTuple(Tiler)) {
         const ds = @typeInfo(DivL.Shape).@"struct".field_types;
         const dd = @typeInfo(DivL.Stride).@"struct".field_types;
@@ -985,11 +997,11 @@ fn Zip2ByPlan(comptime DivL: type, comptime Tiler: type) type {
 
     const t_types = @typeInfo(Tiler).@"struct".field_types;
     const t_len = t_types.len;
-    const total_rank = DivL.rank;
+    const orig_rank = OrigL.rank;
 
-    if (total_rank == 1) {
-        // 1-mode layout with 1-tuple tiler: DivL is already the result of mode 0.
-        return Zip2ByPlan(DivL, t_types[0]);
+    if (orig_rank == 1) {
+        // 1-mode original layout with 1-tuple tiler: DivL is already the result of mode 0.
+        return Zip2ByPlan(OrigL, DivL, t_types[0]);
     }
 
     const DivS = @typeInfo(DivL.Shape).@"struct".field_types;
@@ -998,17 +1010,18 @@ fn Zip2ByPlan(comptime DivL: type, comptime Tiler: type) type {
     const plan = comptime blk: {
         var tile_s: [t_len]type = undefined;
         var tile_d: [t_len]type = undefined;
-        var rest_s: [total_rank]type = undefined;
-        var rest_d: [total_rank]type = undefined;
+        var rest_s: [orig_rank]type = undefined;
+        var rest_d: [orig_rank]type = undefined;
 
         for (0..t_len) |i| {
-            const Sub = Zip2ByPlan(Layout(DivS[i], DivD[i]), t_types[i]);
+            const OrigMode = @TypeOf(@as(OrigL, undefined).mode(i));
+            const Sub = Zip2ByPlan(OrigMode, Layout(DivS[i], DivD[i]), t_types[i]);
             tile_s[i] = Sub.TileS;
             tile_d[i] = Sub.TileD;
             rest_s[i] = Sub.RestS;
             rest_d[i] = Sub.RestD;
         }
-        for (t_len..total_rank) |i| {
+        for (t_len..orig_rank) |i| {
             rest_s[i] = DivS[i];
             rest_d[i] = DivD[i];
         }
@@ -1033,7 +1046,8 @@ fn Zip2ByPlan(comptime DivL: type, comptime Tiler: type) type {
             var rs: RestS = undefined;
             var rd: RestD = undefined;
             inline for (0..t_len) |i| {
-                const Sub = Zip2ByPlan(Layout(DivS[i], DivD[i]), t_types[i]);
+                const OrigMode = @TypeOf(@as(OrigL, undefined).mode(i));
+                const Sub = Zip2ByPlan(OrigMode, Layout(DivS[i], DivD[i]), t_types[i]);
                 const r = Sub.unzip(.{ .shape = d.shape[i], .stride = d.stride[i] });
                 if (comptime t_len == 1) {
                     ts = r.ts;
@@ -1045,7 +1059,7 @@ fn Zip2ByPlan(comptime DivL: type, comptime Tiler: type) type {
                 rs[i] = r.rs;
                 rd[i] = r.rd;
             }
-            inline for (t_len..total_rank) |i| {
+            inline for (t_len..orig_rank) |i| {
                 rs[i] = d.shape[i];
                 rd[i] = d.stride[i];
             }
@@ -1057,7 +1071,7 @@ fn Zip2ByPlan(comptime DivL: type, comptime Tiler: type) type {
 fn ZippedDividePlan(comptime L: type, comptime Tiler: type) type {
     @setEvalBranchQuota(30_000);
     const Div = LogicalDividePlan(L, Tiler);
-    const Zip = Zip2ByPlan(Div.Out, Tiler);
+    const Zip = Zip2ByPlan(L, Div.Out, Tiler);
     const OutL = Layout(@Tuple(&.{ Zip.TileS, Zip.RestS }), @Tuple(&.{ Zip.TileD, Zip.RestD }));
     return struct {
         const Out = OutL;
@@ -1767,6 +1781,18 @@ test "logicalDivide avoids u32 ceil overflow on maxInt(u32) extent" {
     const DivMax = logicalDivide(layout_mod.makeLayout(max32, Int(1){}), Int(2){});
     try std.testing.expectEqual(@as(u32, 0x8000_0000), DivMax.shape[1]);
     try std.testing.expect(@TypeOf(DivMax.stride[1]) == Int(2));
+
+}
+
+test "logicalDivide avoids u32 overflow when tiler running divisor reaches 2^32" {
+    const StaticLayout = layout_mod.StaticLayout;
+    var max32: u32 = std.math.maxInt(u32);
+    _ = &max32;
+    const Div65k = logicalDivide(layout_mod.makeLayout(max32, Int(1){}), StaticLayout(65536, 65536){});
+    try std.testing.expect(@TypeOf(Div65k.shape[0]) == Int(65536));
+    try std.testing.expect(@TypeOf(Div65k.stride[0]) == Int(65536));
+    try std.testing.expect(@TypeOf(Div65k.shape[1][0]) == Int(65536));
+    try std.testing.expectEqual(@as(u64, 1), Div65k.shape[1][1]);
 }
 
 test "localTile tiles dynamic global matrix with partial K tail" {
@@ -1803,8 +1829,14 @@ test "localTile pads short tile_coord and supports bare all and flat rest coords
     try std.testing.expectEqual(@as(u32, 8), LT_1d.offset);
 }
 
-test "zippedDivide regroups nested tuple tilers" {
-    const NestedL = layout_mod.StaticRowMajor(.{ .{ 8, 12 }, 5 }){};
+test "zippedDivide regroups nested and singleton tuple tilers" {
+    const StaticLayout = layout_mod.StaticLayout;
+    const StaticRowMajor = layout_mod.StaticRowMajor;
+
+    const ZSingle = zippedDivide(StaticRowMajor(16){}, .{Int(4){}});
+    try std.testing.expect(@TypeOf(ZSingle) == StaticLayout(.{ 4, 4 }, .{ 1, 4 }));
+
+    const NestedL = StaticRowMajor(.{ .{ 8, 12 }, 5 }){};
     const ZNested = zippedDivide(NestedL, .{ .{ Int(2){}, Int(3){} }, Int(5){} });
     try std.testing.expect(@TypeOf(ZNested.shape) == @Tuple(&.{
         @Tuple(&.{ @Tuple(&.{ Int(2), Int(3) }), Int(5) }),

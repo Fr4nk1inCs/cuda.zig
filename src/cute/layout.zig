@@ -59,17 +59,6 @@ fn validateTreeStructure(comptime S: type, comptime D: type) void {
     }
 }
 
-fn hasU64Leaf(comptime T: type) bool {
-    if (T == u64) return true;
-    if (isTuple(T)) {
-        const types = @typeInfo(T).@"struct".field_types;
-        inline for (types) |FieldT| {
-            if (hasU64Leaf(FieldT)) return true;
-        }
-    }
-    return false;
-}
-
 fn staticSizeOf(comptime S: type) comptime_int {
     if (isIntType(S)) return S.value;
     const types = @typeInfo(S).@"struct".field_types;
@@ -837,10 +826,14 @@ fn CompactStrideType(comptime CS: type, comptime Idx: type, comptime col_major: 
 fn MakeCompactReturn(comptime ShapeType: type, comptime col_major: bool) type {
     @setEvalBranchQuota(10_000);
     const CS = CanonicalTuple(ShapeType);
-    const Idx = if (hasU64Leaf(CS) or (isStaticType(CS) and staticSizeOf(CS) > std.math.maxInt(u32))) u64 else u32;
-    comptime var running_t: type = Int(1);
-    const CD = CompactStrideType(CS, Idx, col_major, &running_t);
-    return Layout(CS, CD);
+    const initial_idx = if (needsU64Leaf(CS) or (isStaticType(CS) and staticSizeOf(CS) > std.math.maxInt(u32))) u64 else u32;
+    comptime var probe_running: type = Int(1);
+    const ProbeCD = CompactStrideType(CS, initial_idx, col_major, &probe_running);
+    const ProbeL = Layout(CS, ProbeCD);
+    const FinalIdx = ProbeL.Index;
+    comptime var final_running: type = Int(1);
+    const FinalCD = CompactStrideType(CS, FinalIdx, col_major, &final_running);
+    return Layout(CS, FinalCD);
 }
 
 fn evalCompactStride(
@@ -979,6 +972,23 @@ test "StaticRowMajor widens Index to u64 when size exceeds u32" {
     const HugeStatic = StaticRowMajor(.{ 65536, 65536 });
     try std.testing.expect(HugeStatic.Index == u64);
     try std.testing.expect(@TypeOf((HugeStatic{}).size()) == Int(65536 * 65536));
+}
+
+test "makeColMajor and makeRowMajor widen dynamic strides to u64 after oversized static prefix" {
+    var m32: u32 = 3;
+    var n32_s: u32 = 5;
+    _ = .{ &m32, &n32_s };
+    const col_wide = makeColMajor(.{ Int(65536){}, Int(65536){}, m32, n32_s });
+    try std.testing.expect(@TypeOf(col_wide).Index == u64);
+    try std.testing.expect(@TypeOf(col_wide.stride[2]) == Int(65536 * 65536));
+    try std.testing.expect(@TypeOf(col_wide.stride[3]) == u64);
+    try std.testing.expectEqual(@as(u64, 3 * 65536 * 65536), col_wide.stride[3]);
+
+    const row_wide = makeRowMajor(.{ m32, n32_s, Int(65536){}, Int(65536){} });
+    try std.testing.expect(@TypeOf(row_wide).Index == u64);
+    try std.testing.expect(@TypeOf(row_wide.stride[1]) == Int(65536 * 65536));
+    try std.testing.expect(@TypeOf(row_wide.stride[0]) == u64);
+    try std.testing.expectEqual(@as(u64, 5 * 65536 * 65536), row_wide.stride[0]);
 }
 
 test "broadcast layout size, cosize, and indexing" {
