@@ -31,9 +31,12 @@ pub const Tensor = tensor.Tensor;
 pub const makeTensor = tensor.makeTensor;
 
 const atom_copy = @import("cute/atom/copy.zig");
+const atom_mma = @import("cute/atom/mma.zig");
 
 pub const atom = struct {
     pub const GmemToSmemTiledCopy = atom_copy.GmemToSmemTiledCopy;
+    pub const SM80_16x8x16 = atom_mma.SM80_16x8x16;
+    pub const TiledMma = atom_mma.TiledMma;
 };
 
 test {
@@ -44,4 +47,5 @@ test {
     _ = composed_layout;
     _ = tensor;
     _ = atom_copy;
+    _ = atom_mma;
 }
