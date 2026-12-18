@@ -30,6 +30,12 @@ pub const makeComposedLayout = composed_layout.makeComposedLayout;
 pub const Tensor = tensor.Tensor;
 pub const makeTensor = tensor.makeTensor;
 
+const atom_copy = @import("cute/atom/copy.zig");
+
+pub const atom = struct {
+    pub const GmemToSmemTiledCopy = atom_copy.GmemToSmemTiledCopy;
+};
+
 test {
     _ = int;
     _ = layout;
@@ -37,4 +43,5 @@ test {
     _ = swizzle;
     _ = composed_layout;
     _ = tensor;
+    _ = atom_copy;
 }
