@@ -22,14 +22,15 @@ fn gemm16x16x16(p: Params) callconv(.kernel) void {
     const lane = ptx.laneId();
     const smem_base: [*]addrspace(.shared) u8 = @ptrCast(&dyn_smem);
 
-    const gA = cute.Tensor([*]const addrspace(.global) f16, TileLayout, null).init(p.a);
-    const gB = cute.Tensor([*]const addrspace(.global) f16, TileLayout, null).init(p.b);
-    const gC = cute.Tensor([*]addrspace(.global) f32, TileLayout, null).init(p.c);
+    const gA = cute.makeTensor(p.a, TileLayout{});
+    const gB = cute.makeTensor(p.b, TileLayout{});
+    const gC = cute.makeTensor(p.c, TileLayout{});
 
     const sA_ptr: [*]addrspace(.shared) f16 = @ptrCast(@alignCast(smem_base));
     const sB_ptr: [*]addrspace(.shared) f16 = @ptrCast(@alignCast(&smem_base[p.smem_b_offset]));
-    const sA = cute.Tensor([*]addrspace(.shared) f16, TileLayout, TileSwizzle).init(sA_ptr);
-    const sB = cute.Tensor([*]addrspace(.shared) f16, TileLayout, TileSwizzle).init(sB_ptr);
+    const smem_layout = cute.makeComposedLayout(TileSwizzle, cute.Int(0){}, TileLayout{});
+    const sA = cute.makeTensor(sA_ptr, smem_layout);
+    const sB = cute.makeTensor(sB_ptr, smem_layout);
 
     const cp_row = lane >> 1;
     const cp_col = (lane & 1) * 8;

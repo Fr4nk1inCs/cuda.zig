@@ -1163,6 +1163,10 @@ fn LocalTilePlan(comptime L: type, comptime Tiler: type, comptime TileCoord: typ
     };
 }
 
+pub fn LocalTileReturn(comptime L: type, comptime Tiler: type, comptime TileCoord: type) type {
+    return LocalTilePlan(L, Tiler, TileCoord).Out;
+}
+
 /// Extracts one CTA's tile layout + linear offset from `layout`:
 /// `zippedDivide(layout, tiler).sliceWithOffset(.{ repeatAll(tile_rank), tile_coord })`.
 pub fn localTile(
@@ -1226,6 +1230,10 @@ fn LocalPartitionPlan(comptime L: type, comptime ThreadLayout: type) type {
             return z.sliceWithOffset(.{ thr_coord, repeatAllVal(rest_rank) });
         }
     };
+}
+
+pub fn LocalPartitionReturn(comptime L: type, comptime ThreadLayout: type) type {
+    return LocalPartitionPlan(L, ThreadLayout).Out;
 }
 
 /// Tiles `layout` by `productEach(thread_layout.shape)` and slices at

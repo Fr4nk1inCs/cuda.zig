@@ -1,9 +1,9 @@
 const int = @import("cute/int.zig");
-pub const layout = @import("cute/layout.zig");
+const layout = @import("cute/layout.zig");
 const algebra = @import("cute/algebra.zig");
 const swizzle = @import("cute/swizzle.zig");
 const composed_layout = @import("cute/composed_layout.zig");
-pub const tensor = @import("cute/tensor.zig");
+const tensor = @import("cute/tensor.zig");
 
 pub const Int = int.Int;
 pub const intVal = int.intVal;
@@ -28,6 +28,7 @@ pub const Swizzle = swizzle.Swizzle;
 pub const ComposedLayout = composed_layout.ComposedLayout;
 pub const makeComposedLayout = composed_layout.makeComposedLayout;
 pub const Tensor = tensor.Tensor;
+pub const makeTensor = tensor.makeTensor;
 
 test {
     _ = int;
