@@ -1,4 +1,4 @@
-# cuda-zig
+# cuda.zig
 
 > [!CAUTION]
 > This project is an **unstable experimental prototype**.
@@ -44,7 +44,7 @@ pub fn run(ctx: cuda.driver.Context, stream: cuda.driver.Stream, p: Params) !voi
 Add `cuda` to `build.zig.zon`:
 
 ```bash
-zig fetch --save git+https://github.com/Fr4nk1inCs/cuda-zig
+zig fetch --save git+https://github.com/Fr4nk1inCs/cuda.zig
 ```
 
 Wire the library and compile your kernel cubin in `build.zig`:
@@ -79,14 +79,14 @@ pub fn build(b: *std.Build) void {
 ## Architecture
 
 - **`build.zig` (`DeviceTarget`):** Compiles Zig device code to PTX via `nvptx64-cuda-none`, assembles `.cubin` with `ptxas`, and embeds it into host modules.
-- **`cuda.cute`:** Provides pure-`comptime` CuTe-style layouts, swizzles, and tensor views shared across host and device.
+- **`cuda.cute`:** CuTe-style static/runtime layouts, layout algebra, swizzles, tensor views, and tiled copy/MMA atoms.
 - **`cuda.ptx`:** Wraps `sm_80+` inline PTX instructions for indexing, synchronization, async copies, matrix loads, and Tensor Core MMA.
 - **`cuda.driver`:** Dynamically loads `libcuda.so.1` via `std.DynLib` and exposes explicit, non-owning handles parameterized by `Context`.
 
 ## Limitations
 
 - **Stability:** Experimental prototype; all APIs are subject to breaking changes.
-- **Completeness:** Minimal primitive set only—no built-in op library, runtime layout strides, algebraic composition, warp collectives, `libdevice`, CUDA graphs, NVRTC, or `sm_90+` TMA/WGMMA.
+- **Completeness:** Minimal primitive set only—no built-in op library, warp collectives, `libdevice`, CUDA graphs, NVRTC, or `sm_90+` TMA/WGMMA.
 - **Requirements:** Zig `0.17.0` on Linux `x86_64`, NVIDIA CUDA Toolkit (`ptxas`, `cuobjdump`), and an NVIDIA driver providing `libcuda.so.1` (`sm_80+` GPU).
 
 ## LLM Usage

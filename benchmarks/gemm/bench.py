@@ -54,7 +54,7 @@ def time_fn(callable_fn, warmup: int, iters: int) -> float:
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Benchmark cuda-zig FP16 TN GEMM vs PyTorch cuBLAS")
+    parser = argparse.ArgumentParser(description="Benchmark cuda.zig FP16 TN GEMM vs PyTorch cuBLAS")
     parser.add_argument(
         "--lib",
         type=pathlib.Path,
